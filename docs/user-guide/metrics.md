@@ -22,7 +22,8 @@ MLServer exposes metrics for inference outcomes, cleanup failures,
 | `pool_cleanup_failures_total`   | Number of failed inference pool cleanup operations.                 |
 | `batch_request_queue`           | Queue size for the [adaptive batching](./adaptive-batching) queue.  |
 | `parallel_request_queue`        | Histogram of callers waiting for [worker](./parallel-inference) responses when a message is scheduled, including model updates. |
-
+| `mlserver_live_frontends`       | Number of live [frontend processes](./parallel-inference); scrape any frontend — the value is aggregated across the supervisor and frontends through Prometheus multiprocess mode. Alert when it stays below `frontend_workers` (including zero after the restart budget is exhausted). |
+| `mlserver_frontend_restarts_total` | Total frontend process restarts, labelled by `frontend_id`.      |
 ### REST Server Metrics
 
 On top of the default set of metrics, MLServer's REST server will also expose a
