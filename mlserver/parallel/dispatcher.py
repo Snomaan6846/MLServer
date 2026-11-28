@@ -337,6 +337,47 @@ class Dispatcher:
             return None
         return worker, pid
 
+    def _least_inflight_pid(self, pool: str | None) -> int:
+        """Least-in-flight worker selection (nginx least_conn semantics).
+
+        Uses the existing ``_workers_map`` in-flight tracking (message
+        IDs per worker, maintained by _track_message/_clear_message on
+        every completion path — no new state, no drift risk). Ties are
+        broken by advancing the pool's round-robin iterator, preserving
+        load spread when workers are equally loaded.
+
+        Batched models never reach this method (the sticky path in
+        _get_worker returns first), so batcher traffic concentration is
+        preserved.
+        """
+        pids = self._pool_pids.get(pool, [])
+        if not pids:
+            raise KeyError(pool)
+        # in-flight count per candidate pid (0 for idle workers) —
+        # via the AsyncResponses tracker (WeakKeyDictionary keyed by
+        # Worker; message IDs are added on schedule, removed on every
+        # completion path including cancel/worker-stop)
+        tracker = self._async_responses._workers_map
+        counts = {
+            pid: len(tracker.get(self._ready_workers[pid], ()))
+            for pid in pids
+            if pid in self._ready_workers
+        }
+        if not counts:
+            raise StopIteration()
+        minimum = min(counts.values())
+        tied = [pid for pid, count in counts.items() if count == minimum]
+        if len(tied) == 1:
+            return tied[0]
+        # tie-break: advance the existing RR iterator until it yields
+        # one of the tied workers (bounded, preserves spread)
+        iterator = self._pool_round_robins[pool]
+        for _ in range(len(pids)):
+            candidate = next(iterator)
+            if candidate in tied:
+                return candidate
+        return tied[0]
+
     def _reset_round_robin(self) -> None:
         self._sorted_ready_pids = sorted(self._ready_workers)
         # Partitions are derived from the ready set, so tags of workers
@@ -582,7 +623,7 @@ class Dispatcher:
             else None
         )
         try:
-            worker_pid = next(self._pool_round_robins[pool])
+            worker_pid = self._least_inflight_pid(pool)
         except (KeyError, StopIteration):
             raise NoWorkersAvailable() from None
         # A foreign loop (worker replacement on another event loop) can

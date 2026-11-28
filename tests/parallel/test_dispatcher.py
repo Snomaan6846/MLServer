@@ -1060,3 +1060,104 @@ def test_sticky_routing_moves_off_dead_worker(dispatcher: Dispatcher):
     for _ in range(10):
         worker, pid = dispatcher._get_worker("batched-model")
         assert pid != first_pid
+
+
+def _dispatcher_with_workers(pids):
+    """A bare dispatcher with mock workers registered (no event loop
+    needed — mirrors the sticky-routing tests above)."""
+    import multiprocessing
+
+    dispatcher = Dispatcher({}, multiprocessing.Queue())
+    workers = {}
+    for pid in pids:
+        worker = Mock(spec=Worker)
+        worker.pid = pid
+        dispatcher.on_worker_ready(worker)
+        workers[pid] = worker
+    return dispatcher, workers
+
+
+def _set_inflight(dispatcher: Dispatcher, worker, *message_ids: str):
+    """Simulate in-flight load through the production tracker."""
+    tracker = dispatcher._async_responses._workers_map
+    tracker[worker] = set(message_ids)
+
+
+def test_least_inflight_prefers_idle_worker():
+    """A loaded worker is skipped in favour of an idle one (nginx
+    least_conn semantics) — the REG-2 mechanism: pure round-robin
+    piles requests onto an already-busy worker and inflates tails."""
+    dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
+    _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
+    _set_inflight(dispatcher, workers[22], "m4")
+
+    assert dispatcher._get_worker("plain-model")[1] == 33
+
+
+def test_least_inflight_beats_round_robin():
+    """The worker round-robin would pick next must be skipped when it
+    is the most loaded — this is exactly the cell where pure RR (the
+    pre-fix behaviour) queues onto a busy worker."""
+    dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
+    # Exhaust one full RR rotation while all workers are idle, so the
+    # next RR candidate is deterministic (pid 11 again).
+    for _ in range(3):
+        dispatcher._get_worker("plain-model")
+
+    _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
+
+    selected = dispatcher._get_worker("plain-model")[1]
+    assert selected != 11
+
+
+def test_least_inflight_tie_breaks_via_round_robin():
+    """Equally loaded workers still spread across the pool — the
+    tie-break advances the round-robin so least-conn cannot collapse
+    onto a single worker."""
+    dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
+    for worker in workers.values():
+        _set_inflight(dispatcher, worker, "m")
+
+    seen = {dispatcher._get_worker("plain-model")[1] for _ in range(10)}
+    assert len(seen) > 1
+
+
+def test_least_inflight_single_worker():
+    """pw=1: the lone worker is always selected, loaded or not — the
+    small-payload workload boundary is structurally unaffected."""
+    dispatcher, workers = _dispatcher_with_workers((11,))
+    _set_inflight(dispatcher, workers[11], "m1", "m2")
+
+    assert dispatcher._get_worker("plain-model")[1] == 11
+
+
+def test_least_inflight_batched_model_keeps_sticky_concentration():
+    """Batched models bypass least-in-flight: their traffic must stay
+    concentrated on one worker so the worker-side batcher sees the
+    full rate (the REG-10 architecture invariant)."""
+    dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
+    dispatcher._routing_rotation = 0
+    dispatcher.set_model_batched("batched-model", True)
+    # Even with wildly uneven load, the sticky path must not scatter.
+    _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
+
+    selected = {dispatcher._get_worker("batched-model")[1] for _ in range(10)}
+    assert len(selected) == 1
+
+
+def test_least_inflight_clearing_load_frees_worker():
+    """Completions flow through the same tracker: once a worker's
+    in-flight set drains, it becomes selectable again."""
+    dispatcher, workers = _dispatcher_with_workers((11, 22))
+    _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
+    _set_inflight(dispatcher, workers[22], "m4", "m5")
+
+    assert dispatcher._get_worker("plain-model")[1] == 22
+
+    # 22 completes everything; 11 stays loaded.
+    dispatcher._async_responses._workers_map[workers[22]].clear()
+    assert dispatcher._get_worker("plain-model")[1] == 22
+    # and once 11 also drains, both are selectable again.
+    dispatcher._async_responses._workers_map[workers[11]].clear()
+    seen = {dispatcher._get_worker("plain-model")[1] for _ in range(4)}
+    assert seen == {11, 22}
