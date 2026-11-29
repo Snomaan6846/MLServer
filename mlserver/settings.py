@@ -711,28 +711,6 @@ class Settings(BaseSettings):
     parsing. Standard JSON requests follow ``rest_worker_json``.
     """
 
-    rest_fast_parse: bool = False
-    """Parse unary REST inference JSON with the native span fast path.
-
-    Requires ``rest_worker_json`` and the compiled native parser
-    (``mlserver/codecs/fastspan/libfastspan.so``); enabling the flag
-    without either is a startup error. Numeric tensor ``data`` arrays
-    whose declared datatype is FP32, FP64, INT8-64, UINT8-64 or BOOL
-    are parsed by a native C parser directly from the request bytes
-    into the target buffer, skipping the intermediate Python list of
-    floats. The fast path is a strict subset of the standard path:
-    any payload it cannot reproduce exactly (non-numeric datatypes,
-    grammar it does not accept, values whose semantics differ) falls
-    back to the standard parse, so wire behaviour is unchanged.
-
-    Decoded inputs are NumPy views of the parsed buffer: repeated
-    ``decode()`` calls on the same input return views of one buffer,
-    so a model that decodes an input, mutates it in place and decodes
-    it again observes its own mutation. List-based parsing hands out a
-    fresh copy per decode; models that decode each input once (the
-    common pattern) are unaffected.
-    """
-
     @model_validator(mode="after")
     def validate_frontend_workers_needs_zmq(self) -> Self:
         # queue transport uses inherited pipe FDs; not shareable across processes
@@ -777,32 +755,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "rest_worker_binary requires rest_binary_tensor to be enabled"
             )
-        return self
-
-    @model_validator(mode="after")
-    def validate_fast_parse_needs_worker_json(self) -> Self:
-        """
-        Fail fast on ``rest_fast_parse`` misconfiguration.
-
-        The flag requires ``rest_worker_json`` (raw bytes only reach a
-        parse site on the worker JSON path) and the compiled native
-        parser. A deployment that enables the flag without either is
-        silently not getting what it asked for — reject it at startup
-        instead, the same as every other flag-precondition check.
-        """
-        if self.rest_fast_parse and not self.rest_worker_json:
-            raise ValueError("rest_fast_parse requires rest_worker_json to be enabled")
-        if self.rest_fast_parse:
-            from .codecs.fastspan import _load
-
-            if _load() is None:
-                raise ValueError(
-                    "rest_fast_parse is enabled but the native parser "
-                    "(mlserver/codecs/fastspan/libfastspan.so) is not "
-                    "available in this installation. Build it (make "
-                    "fastspan, or the image-build compile step) or "
-                    "disable the flag."
-                )
         return self
 
     root_path: str = ""

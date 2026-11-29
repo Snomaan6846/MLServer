@@ -80,44 +80,13 @@ def _json_content(headers: dict[str, str]) -> bool:
     )
 
 
-class _FastPathUnavailable(Exception):
-    """Internal signal: the orchestrator chose the standard path."""
-
-
-def _reject_fast_path(_body: bytes) -> InferenceRequest:
-    raise _FastPathUnavailable()
-
-
-def _try_fast_parse(body: bytes) -> InferenceRequest | None:
-    """Attempt the native span fast path; ``None`` means use the standard path.
-
-    The orchestrator's strict-subset contract: any payload the native
-    parser cannot reproduce exactly (unsupported datatype, grammar it
-    rejects, envelope mismatch, native library absent) falls back to
-    the standard parse — whose validation errors become the usual HTTP
-    422 reply. The fast path never accepts what the standard path
-    rejects, and never changes a value it does accept.
-    """
-    from ..codecs.fast_json import fastspan_parser, parse_inference_request
-
-    try:
-        return parse_inference_request(body, _reject_fast_path, fastspan_parser)
-    except _FastPathUnavailable:
-        return None
-
-
 def parse_body(
     body: bytes,
     json_content: bool = True,
-    fast_parse: bool = False,
 ) -> InferenceRequest | RawReply:
     """Use the existing JSON-object/schema path and FastAPI error locations."""
     if not body:
         return _missing_body()
-    if fast_parse and json_content:
-        fast = _try_fast_parse(body)
-        if fast is not None:
-            return fast
     decoded: Any = body
     if json_content:
         try:
@@ -207,7 +176,6 @@ async def process_raw_request(
                 payload = parse_body(
                     body,
                     _json_content(headers),
-                    fast_parse=worker._settings.rest_fast_parse,
                 )
             if isinstance(payload, RawReply):
                 return ModelResponseMessage(id=request.id, return_value=payload)
@@ -311,7 +279,6 @@ class RawEndpoints:
                 invalid = parse_body(
                     body,
                     json_content,
-                    fast_parse=self._data_plane._settings.rest_fast_parse,
                 )
                 metrics.excluded_duration = perf_counter() - started
                 metrics.enabled = not isinstance(invalid, RawReply)
@@ -361,7 +328,6 @@ class RawEndpoints:
                     invalid = parse_body(
                         body,
                         json_content,
-                        fast_parse=self._data_plane._settings.rest_fast_parse,
                     )
                     metrics.enabled = not isinstance(invalid, RawReply)
                     metrics.excluded_duration = (
@@ -383,7 +349,6 @@ class RawEndpoints:
                 payload = parse_body(
                     body,
                     json_content,
-                    fast_parse=self._data_plane._settings.rest_fast_parse,
                 )
                 if isinstance(payload, RawReply):
                     reply = payload

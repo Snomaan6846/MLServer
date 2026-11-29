@@ -7,7 +7,7 @@ first ``decode_input`` could not perform in-place preprocessing
 (``image *= 0.5`` raised ``ValueError``). The codec now copies when
 the backing is read-only (matching the writable array the list path
 always produced) and preserves the zero-copy view when the backing
-is writable (the fastspan parser's fresh buffers).
+is writable (parsers that hand out fresh buffers).
 """
 
 import numpy as np
@@ -35,7 +35,7 @@ def _binary_request(values: list[float], shape: list[int]) -> InferenceRequest:
 
 
 def _writable_input(arr: np.ndarray, shape: list[int]) -> RequestInput:
-    """A request input carrying a WRITABLE ndarray root (the fastspan
+    """A request input carrying a WRITABLE ndarray root (a parser's
     parser's shape) — the zero-copy view must be preserved. Uses
     model_construct to avoid pydantic's list coercion copying the
     buffer (the same pattern the gRPC raw path uses)."""
@@ -83,7 +83,7 @@ def test_binary_rest_request_bytes_unchanged_after_mutation():
 
 
 def test_writable_backing_keeps_zero_copy_view():
-    """A WRITABLE ndarray root (the fastspan parser's output) must
+    """A WRITABLE ndarray root (a parser's output) must
     keep the zero-copy view — the copy is only for read-only
     backings, not a blanket regression to copying."""
     from mlserver.codecs.numpy import _to_ndarray

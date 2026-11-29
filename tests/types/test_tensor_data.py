@@ -40,9 +40,8 @@ def test_tensor_data_ndarray_root_is_not_walked():
 
 
 def test_inference_request_ndarray_data_is_not_walked():
-    """The request-attachment shape (the fast JSON parse attaches the
-    span-parsed array before model_validate): no walk, identity
-    kept."""
+    """The request-attachment shape (a parser attaches the array
+    before model_validate): no walk, identity kept."""
     data = _observed()
     request = InferenceRequest.model_validate(
         {"inputs": [{"name": "i", "datatype": "FP32", "shape": [1, 3], "data": data}]}

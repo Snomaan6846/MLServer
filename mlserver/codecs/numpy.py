@@ -137,7 +137,7 @@ def _to_ndarray(input_or_output: InputOrOutput) -> np.ndarray:
             return np.concatenate(decoded)
 
     # Zero-copy fast path: an ndarray of the target dtype (from the
-    # binary REST path or the native JSON span parser) is reshaped
+    # binary REST path) is reshaped
     # into a view — no element walk, no copy. Safety: the request
     # is consumed once by the model (the response pipeline copies
     # independently, see _encode_data); the batcher's
@@ -146,8 +146,8 @@ def _to_ndarray(input_or_output: InputOrOutput) -> np.ndarray:
     # copies anyway, so the view is only exposed in the direct
     # single-process topology where the request is short-lived.
     # Boundary: repeated decode() calls within one request return
-    # views of the same buffer when the backing is WRITABLE (the
-    # span parser's fresh buffers), so an in-place mutation is
+    # views of the same buffer when the backing is WRITABLE (a
+    # parser's fresh buffers), so an in-place mutation is
     # visible to later decodes. Read-only backings (np.frombuffer
     # over request bytes) copy per decode, like list roots —
     # mutations never reach the immutable request bytes.

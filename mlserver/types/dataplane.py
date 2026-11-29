@@ -73,8 +73,8 @@ class TensorData(RootModel[list[Any] | Any]):
         # walks every element into a temporary scalar list before the
         # Any branch keeps the original array — O(N) work for an
         # identity result. The array's metadata (datatype, element
-        # count) is validated where it is produced (the span parser,
-        # the codecs), not here; every other root type takes the
+        # count) is validated where it is produced (the codecs),
+        # not here; every other root type takes the
         # original validation unchanged through the handler.
         from numpy import ndarray
 
