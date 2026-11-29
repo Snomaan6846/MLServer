@@ -70,15 +70,15 @@ with Diagram(
             metrics = FastAPI("Metrics\n:8082 · Prometheus")
             dataplane = Rack("DataPlane\nInference Orchestration")
             middleware = Rack("Middleware\nCloudEvents · Hooks")
+            batcher = Rack(
+                "Adaptive Batcher\nmerges · dispatches\nbatches least-in-flight"
+            )
             dispatcher = Rack("Dispatcher\nZeroMQ replies routed\nper frontend")
 
         with Cluster(
             "Inference Workers (shared)",
             graph_attr={"bgcolor": "#F0FFF0", "pencolor": "#7ED321"},
         ):
-            batcher = Rack(
-                "Adaptive Batcher\nlives next to the model\n(model-affine routing)"
-            )
             codec = Rack("Codec Pipeline\nndarray-native encode · decode")
             workers = Server("Worker Processes\nmultiprocessing")
 
@@ -106,14 +106,15 @@ with Diagram(
     rest >> Edge(color="#4B9A1E") >> dataplane
     grpc >> Edge(color="#4B9A1E") >> dataplane
     dataplane >> Edge(color="#4B9A1E") >> middleware
+    middleware >> Edge(label="batched models", color="#7D3C98") >> batcher
+    batcher >> Edge(label="formed batches", color="#7D3C98") >> dispatcher
     middleware >> Edge(label="dispatch", color="#C0392B") >> dispatcher
 
     # ── Data plane: dispatcher → shared workers (ZeroMQ) ──────
     dispatcher >> Edge(label="ZeroMQ data plane", color="#C0392B") >> workers
 
     # ── In-worker execution ────────────────────────────────────
-    workers >> Edge(color="#7D3C98") >> batcher
-    batcher >> Edge(color="#7D3C98") >> codec
+    workers >> Edge(color="#7D3C98") >> codec
 
     # ── Control plane: supervisor ↔ frontends (pipes) ─────────
     (

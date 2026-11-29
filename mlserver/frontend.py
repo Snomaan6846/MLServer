@@ -32,12 +32,10 @@ from .rest.server import _NOT_ACCEPTING
 
 from .parallel.registry import ENV_HASH_ATTR, InferencePoolRegistry
 from .parallel.zmq import create_endpoint
-from .parallel.messages import ModelUpdateMessage, ModelUpdateType
 from .parallel.shared import (
     ApplyAck,
     ApplyLoad,
     ApplyUnload,
-    CancelRequest,
     deserialise_model_settings,
     OpRequest,
     OpResult,
@@ -555,9 +553,8 @@ class FrontendSupervisor:
         # exactly one accept queue) bound here in the supervisor and
         # duplicated into every frontend, plus the peer load array the
         # frontends publish their connection counts into. Binding here
-        # also fails fast on port conflicts (previously each frontend
-        # discovered them by crash-looping through its restart budget)
-        # and keeps the port held across frontend restart gaps: pending
+        # also fails fast on port conflicts and keeps the port held
+        # across frontend restart gaps: pending
         # connections queue instead of being refused.
         # RawArray: no lock — slot writes are aligned int32s whose
         # worst-case race is a stale read for one publish interval.
@@ -569,23 +566,6 @@ class FrontendSupervisor:
         )
 
     async def _start_shared_pool(self) -> None:
-        # Warn when rotation could fragment batch windows: a rotation
-        # mid-window splits the batcher's traffic across two workers.
-        rotation = self._settings.parallel_routing_rotation
-        if rotation > 0:
-            for model_settings in self._models_settings:
-                batch_time = model_settings.max_batch_time or 0
-                if batch_time > 0 and rotation <= batch_time:
-                    logger.warning(
-                        "parallel_routing_rotation (%.1fs) is not larger "
-                        "than max_batch_time (%.1fs) for model '%s': "
-                        "rotation may fragment batch windows across "
-                        "workers. Keep rotation at least a few times "
-                        "larger than the batch window.",
-                        rotation,
-                        batch_time,
-                        model_settings.name,
-                    )
         self._pool_registry = InferencePoolRegistry(
             self._settings,
             on_worker_stop=[
@@ -730,8 +710,6 @@ class FrontendSupervisor:
             op_task.add_done_callback(self._op_tasks.discard)
         elif isinstance(message, ApplyAck):
             await self._handle_ack(frontend_id, message)
-        elif isinstance(message, CancelRequest):
-            self._handle_cancel(message)
         elif isinstance(message, StartupApplyFailed):
             self._handle_startup_apply_failed(frontend_id, message, control)
         else:
@@ -1243,36 +1221,6 @@ class FrontendSupervisor:
             # slot, the lookup above returns the REPLACEMENT — which
             # must not be terminated for its predecessor's failure.
             self._terminate_frontend_for_restart(frontend_id, proc, control)
-
-    def _handle_cancel(self, message: CancelRequest) -> None:
-        """Forward a request cancellation to the worker that holds it."""
-        if self._pool_registry is None:
-            return
-        worker = self._pool_registry.find_worker(message.worker_pid)
-        if worker is None:
-            return
-        try:
-            worker.send_update(
-                ModelUpdateMessage(
-                    update_type=ModelUpdateType.Cancel,
-                    model_settings=ModelSettings(
-                        name=message.model_name,
-                        implementation="mlserver.model.MLModel",
-                        # The eviction targets this version's batcher,
-                        # not the name's default version.
-                        parameters=(
-                            {"version": message.model_version}
-                            if message.model_version is not None
-                            else None
-                        ),
-                    ),
-                    request_id=message.request_id,
-                )
-            )
-        except Exception:
-            # Accept-and-discard remains correct if the cancel is lost,
-            # but the loss should be visible to operators.
-            logger.warning("Failed forwarding cancel for %s", message.request_id)
 
     # ------------------------------------------------------------------
     # Broadcasts

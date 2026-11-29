@@ -1,4 +1,5 @@
 import asyncio
+import os
 import random
 import string
 from datetime import datetime, timedelta, timezone
@@ -357,3 +358,29 @@ class MetadataEchoModel(EchoModel):
         )
         response.outputs[0].parameters = Parameters(decimal=Decimal("2.72"))
         return response
+
+
+class PidModel(MLModel):
+    """Reports the pid of the process that executed the prediction.
+
+    Used by placement tests that must observe WHICH process ran a
+    request (e.g. batched-model traffic spreading across pool workers).
+    Ignores the request payload entirely.
+    """
+
+    async def load(self) -> bool:
+        self.ready = True
+        return True
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="pid",
+                    datatype="INT64",
+                    shape=[1],
+                    data=[os.getpid()],
+                )
+            ],
+        )

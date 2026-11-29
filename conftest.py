@@ -62,6 +62,7 @@ TEST_ONLY_EXTRA_IMPLEMENTATIONS = {
     "tests.fixtures.ExoticEchoModel",
     "tests.fixtures.TrackedStreamModel",
     "tests.fixtures.TrackedSingleShotModel",
+    "tests.fixtures.PidModel",
     "tests.metrics.test_custom.CustomMetricsModel",
     "tests.batching.test_hooks.RecordingBatchModel",
     "fixtures.SumModel",

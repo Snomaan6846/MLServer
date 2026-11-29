@@ -128,17 +128,16 @@ class MLServer:
                 model_operation_timeout=self._settings.model_operation_timeout,
             )
 
-        # The adaptive batcher wraps the model at its point of execution.
-        # In the supervised topology (frontend_workers >= 1) the worker's
-        # registry installs it (one batcher in the shared worker sees
-        # every frontend's traffic — a per-frontend batcher would only
-        # see 1/N of it). At frontend_workers == 0 (the default, direct
-        # server) the batcher stays in the MAIN process, wrapping the
-        # parallel wrapper exactly as before the multi-frontend change:
-        # direct deployments keep their previous behaviour. Models that
-        # opt out of parallel inference (model-level parallel_workers=0)
-        # always run in-process and always get the main-process batcher.
-        batching_in_main = self._settings.frontend_workers == 0
+        # The adaptive batcher wraps the model at its point of
+        # execution, which is always the process that terminates the
+        # REST/gRPC surface: a frontend process in the supervised
+        # topology (frontend_workers >= 2), the direct server itself at
+        # frontend_workers == 0. Each frontend's batcher sees the share
+        # of traffic that frontend accepts and dispatches formed batches
+        # to the pool's workers least-in-flight, so batching composes
+        # with every worker count. Models that opt out of parallel
+        # inference (model-level parallel_workers=0) run in-process and
+        # get the same main-process batcher.
 
         async def _pool_load(model):
             loaded = await self._inference_pool_registry.load_model(model)
@@ -155,10 +154,10 @@ class MLServer:
                 if batched:
                     return await load_batching(model)
                 return loaded
-            if batched and batching_in_main:
-                # Single-frontend topology: wrap the parallel wrapper in
-                # the main process (the previous behaviour); the worker
-                # skipped its own batcher install for this topology.
+            if batched:
+                # Every topology batches in the frontend process (the
+                # direct server's previous behaviour, generalised): the
+                # worker never installs a batcher.
                 return await load_batching(loaded)
             return loaded
 
@@ -166,19 +165,13 @@ class MLServer:
             _pool_load,
             self.add_custom_handlers,
         ]
-        if batching_in_main:
-            # Teardown while the wrapped instance is still in hand, then
-            # the standard chain (a no-op for models without a batcher).
-            self._on_model_unload = [
-                unload_batching,
-                self.remove_custom_handlers,
-                self._inference_pool_registry.unload_model,
-            ]
-        else:
-            self._on_model_unload = [
-                self.remove_custom_handlers,
-                self._inference_pool_registry.unload_model,
-            ]
+        # Teardown while the wrapped instance is still in hand, then
+        # the standard chain (a no-op for models without a batcher).
+        self._on_model_unload = [
+            unload_batching,
+            self.remove_custom_handlers,
+            self._inference_pool_registry.unload_model,
+        ]
         return MultiModelRegistry(
             on_model_load=self._on_model_load,
             on_model_unload=self._on_model_unload,

@@ -26,11 +26,6 @@ _AdaptiveBatchingAttr = "__adaptive_batching__"
 _AdaptiveBatcherStreamingTask: ContextVar[Task[Any] | None] = ContextVar(
     "adaptive_batcher_streaming_task", default=None
 )
-# Dispatch (wire) id of the request currently being queued, set by the
-# worker's request processing so remote cancellations can target it.
-_CurrentDispatchId: ContextVar[str | None] = ContextVar(
-    "adaptive_batcher_dispatch_id", default=None
-)
 
 
 class InvalidBatchingMethod(MLServerError):
@@ -54,8 +49,6 @@ class AdaptiveBatcher:
         self._predict_stream_fn = model.predict_stream
         self.__requests: Queue[tuple[str, InferenceRequest]] | None = None
         self._async_responses: dict[str, Future[InferenceResponse]] = {}
-        # Wire dispatch id -> batcher internal id, for remote cancellation.
-        self._external_ids: dict[str, str] = {}
         self._batching_task = None
         metrics.register("batch_request_queue", "counter of request queue batch size")
 
@@ -91,32 +84,9 @@ class AdaptiveBatcher:
         delattr(self._model, _AdaptiveBatchingAttr)
 
     async def predict(self, req: InferenceRequest) -> InferenceResponse:
-        external_id = _CurrentDispatchId.get()
         internal_id, _ = await self._queue_request(req)
         self._start_batcher_if_needed()
-        try:
-            return await self._wait_response(internal_id)
-        finally:
-            if external_id is not None:
-                self._external_ids.pop(external_id, None)
-
-    def evict(self, external_id: str) -> bool:
-        """Cancel a still-queued request by its wire dispatch id.
-
-        Called from the worker's control path when the dispatching
-        frontend cancels the request. Cancelling the response future is
-        enough: the collection loop skips requests whose future is done,
-        so an evicted request never enters a batch. A request already
-        merged into an executing batch completes and its (ignored) reply
-        is discarded by the frontend.
-        """
-        internal_id = self._external_ids.pop(external_id, None)
-        if internal_id is None:
-            return False
-        future = self._async_responses.get(internal_id)
-        if future is not None and not future.done():
-            future.cancel()
-        return True
+        return await self._wait_response(internal_id)
 
     @property
     def _requests(self) -> Queue[tuple[str, InferenceRequest]]:
@@ -132,10 +102,6 @@ class AdaptiveBatcher:
         req: InferenceRequest,
     ) -> tuple[str, Awaitable[InferenceResponse]]:
         internal_id = generate_uuid()
-        external_id = _CurrentDispatchId.get()
-        # An evict racing this map write can miss — fire-and-forget by design.
-        if external_id is not None:
-            self._external_ids[external_id] = internal_id
 
         # Create the response future before admission can block: a
         # cancel that arrives while the queue is full must find a
@@ -154,10 +120,8 @@ class AdaptiveBatcher:
             await self._requests.put((internal_id, req))
         except BaseException:
             # Admission failed or was cancelled: the request will never
-            # run, so the future and the ID mapping must not leak.
+            # run, so the future must not leak.
             self._async_responses.pop(internal_id, None)
-            if external_id is not None:
-                self._external_ids.pop(external_id, None)
             raise
 
         return internal_id, async_response

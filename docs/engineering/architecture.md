@@ -414,7 +414,7 @@ flowchart TB
 
     DP -->|"predict(payload)"| PM
     PM -->|"ModelRequestMessage"| DISP
-    DISP -->|"Round-robin, or model-affine<br/>for batched models"| REQ_Q
+    DISP -->|"Least-in-flight<br/>(single or pre-batched)"| REQ_Q
     REQ_Q --> W1_SEL
     REQ_Q --> WN_SEL
 
@@ -468,11 +468,10 @@ Each `Worker` is a `multiprocessing.Process` that:
 The `Dispatcher` runs in the main process (or in each frontend process at
 `frontend_workers >= 1`) and:
 
-- Routes `ModelRequestMessage` to workers via round-robin; models with
-  adaptive batching enabled use model-affine routing instead (all
-  requests for a batched model go to one worker per rotation window, so
-  the worker-side batcher sees the full traffic rate; controlled by the
-  `parallel_routing_rotation` setting).
+- Routes `ModelRequestMessage` to workers by least-in-flight selection
+  (every request — single or a frontend-assembled batch — picks the
+  worker with the fewest in-flight requests, ties broken by
+  round-robin).
 - Listens on the shared `_responses` queue for `ModelResponseMessage`,
   or on the frontend's ZeroMQ reply endpoint when the zmq transport is
   active.

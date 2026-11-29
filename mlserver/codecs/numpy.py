@@ -198,8 +198,7 @@ def _to_ndarray(input_or_output: InputOrOutput) -> np.ndarray:
 # mode-aware TensorData serializer (python mode keeps the array,
 # float32 widened to float64) plus orjson's OPT_SERIALIZE_NUMPY render
 # eliminates the Python element list entirely, so there is no
-# materialisation work left to relocate — the reason the old topology
-# gate existed is gone.
+# materialisation work to relocate between processes.
 # Byte-identity with the list path is verified by the wire fixtures.
 
 

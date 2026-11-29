@@ -128,7 +128,6 @@ def supervisor_settings(model_folder: Path) -> Settings:
         parallel_workers=1,
         parallel_inference_transport="zmq",
         model_repository_root=str(model_folder),
-        parallel_routing_rotation=0,
         model_operation_timeout=30,
         parallel_workers_timeout=10,
     )
@@ -561,7 +560,7 @@ async def test_startup_apply_failure_exits_and_recovers_slot(
     assert supervisor._controls.get(slot) is not control
 
     # The terminated frontend must actually exit within the confirm
-    # discipline's budget — pre-fix it hung forever. The wait runs off
+    # discipline's budget. The wait runs off
     # the event loop: the termination itself is an async confirmation
     # task that needs loop iterations to deliver the signal.
     exited = await asyncio.to_thread(connection_wait, [proc.sentinel], 30)
@@ -928,59 +927,17 @@ async def test_grpc_serves_through_shared_frontends(model_folder: Path):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_single_frontend_supervisor_serves_inference(
+async def test_multi_frontend_batches_and_maps_responses(
     model_folder: Path,
 ):
-    """The supervisor topology at frontend_workers=1 serves inference.
-
-    Regression test for the pool's frontend_workers=1 reply-endpoint double-bind: the
-    pool's dispatcher must never bind a frontend-owned reply path (the
-    worker's replies then land on the pool's socket and every inference
-    request hangs). No other test runs the supervisor at frontend_workers=1 — the
-    integration fixtures all use frontend_workers=2."""
-    from mlserver.frontend import FrontendSupervisor
-    from mlserver.settings import Settings, ModelSettings
-    from tests.utils import get_available_ports
-
-    http_port, grpc_port, metrics_port = get_available_ports(3)
-    settings = Settings(
-        http_port=http_port,
-        grpc_port=grpc_port,
-        metrics_port=metrics_port,
-        metrics_endpoint="",
-        frontend_workers=1,
-        parallel_workers=1,
-        parallel_inference_transport="zmq",
-        model_operation_timeout=30,
-    )
-    models = [
-        ModelSettings.parse_file(
-            str(model_folder / "sum-model" / "model-settings.json")
-        )
-    ]
-    supervisor = FrontendSupervisor(settings, models)
-    task = asyncio.create_task(supervisor.start())
-    base_url = f"http://{settings.host}:{settings.http_port}"
-    try:
-        await _wait_ready(base_url, task)
-        assert await _infer(base_url, "sum-model", [4, 5, 6]) == 15
-    finally:
-        await supervisor.stop()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-
-async def test_multi_frontend_batches_in_worker_and_maps_responses(
-    model_folder: Path,
-):
-    """In the supervised topology (frontend_workers >= 1) the batcher
-    lives in the WORKER: the
-    frontends serve plain wrappers, and concurrent requests for a
-    batched model produce correct responses across the shared
-    frontends. Distinct payloads with distinct sums prove the batcher
-    merges and splits without swapping or duplicating responses.
-    Batching mechanics (window, queue, eviction) are covered by the
-    unit tests in tests/batching/."""
+    """In the supervised topology (frontend_workers >= 2) each
+    frontend's batcher merges its requests and dispatches formed
+    batches to the shared pool, and concurrent requests for a batched
+    model produce correct responses across the shared frontends.
+    Distinct payloads with distinct sums prove the batcher merges and
+    splits without swapping or duplicating responses. Batching
+    mechanics (window, queue, eviction) are covered by the unit tests
+    in tests/batching/."""
     from mlserver.frontend import FrontendSupervisor
     from mlserver.settings import Settings, ModelSettings
     from tests.utils import get_available_ports

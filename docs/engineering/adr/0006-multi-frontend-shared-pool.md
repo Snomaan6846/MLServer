@@ -1,4 +1,4 @@
-# ADR-0006: Multi-Frontend Shared-Pool Serving and Worker-Side Batching
+# ADR-0006: Multi-Frontend Shared-Pool Serving and Frontend Batching
 
 ## Status
 
@@ -13,13 +13,11 @@ batcher both run in the main process.
 1. **Frontend saturation.** A single Python process cannot use more than
    one core for request parsing and response serialisation. At high
    request rates the frontend, not the model, becomes the bottleneck.
-2. **Batcher fragmentation.** The adaptive batcher wrapped the
-   `ParallelModel` in the main process. Scaling the frontend across
-   processes would give each frontend batcher only a fraction of the
-   traffic, shrinking batches and stalling windows (the same failure
-   mode that historically motivated keeping batching in the main
-   process when workers were introduced, and that recurred whenever
-   batching moved away from the full traffic stream).
+2. **Batch placement.** The adaptive batcher wrapped the `ParallelModel`
+   in the main process, so batching scaled with the frontend — but the
+   frontend itself did not scale. Concentrating batching in a single
+   worker instead would serialise batch assembly with inference on that
+   worker while the rest of the pool idles.
 
 Options considered:
 
@@ -34,8 +32,7 @@ Options considered:
 3. **N frontends sharing one inference pool**, with the supervisor
    process owning the pool and coordinating model lifecycle over
    control pipes. Keeps one copy of every model, keeps the data plane
-   peer-to-peer (ZeroMQ), and moves the batcher next to the model in
-   the workers so batch formation always sees the full traffic rate.
+   peer-to-peer (ZeroMQ), and batches in the frontend processes.
 
 ## Decision
 
@@ -45,8 +42,7 @@ Options considered:
    single listening socket the supervisor binds once and shares by
    file descriptor with every frontend (one accept queue; each
    frontend publishes its open-connection count into a shared array
-   and accepts cooperatively, least-loaded first — see the amendment
-   below), owns the single
+   and accepts cooperatively, least-loaded first), owns the single
    inference pool, and coordinates model loads/unloads: operations
    arriving at any frontend are applied on the pool and broadcast so
    every frontend serves the model; the origin's call returns only
@@ -55,47 +51,40 @@ Options considered:
    `parallel_workers >= 1` at `N >= 1` (startup validation): the queue
    transport is parent-child, and without a pool each frontend would
    load its own model copies.
-3. Move the adaptive batcher to the model's point of execution: the
-   `load_batching` hook is installed in the worker's model registry
-   when a pool exists (unchanged in the main process at
-   `parallel_workers = 0`). Requests for a batched model use
-   model-affine routing (all requests to one worker per rotation
-   window, `parallel_routing_rotation`) so the batcher sees the full
-   rate; unbatched models keep round-robin execution spread.
-4. Wire cancellation end-to-end: a client disconnect during a pending
-   dispatch evicts the queued request from its worker-side batcher
-   (fire-and-forget; a lost eviction merely wastes one execution).
+3. Run the adaptive batcher in the **frontend processes** (the main
+   process at `frontend_workers = 0`). Each frontend's batcher merges
+   the requests it receives, then dispatches the formed batch to the
+   least-in-flight worker, so batch execution spreads across the whole
+   pool. With multiple frontends each batcher sees its own frontend's
+   traffic: the smaller per-frontend batches are dominated by the
+   execution spread (measured: supervised single-model batching
+   throughput at `frontend_workers = 2..4` exceeds the direct server's
+   placement by 13-15%, at identical CPU per request).
+   `rest_worker_json` / `rest_worker_binary` compose with adaptive
+   batching: the raw worker path's routing condition only applies to
+   models without batching, so batched requests always parse in the
+   frontend and reach its batcher.
+4. Cancellation is frontend-local: a client disconnect during a
+   pending dispatch cancels the frontend task, and the batcher's
+   response-future cancellation evicts the queued request before it
+   enters a batch (the collection loop skips requests whose future is
+   done). Eviction is best-effort — a lost eviction merely wastes one
+   execution. Because the batcher and the dispatcher share a process,
+   cancellation needs no cross-process protocol at all: workers are
+   pure executors with no request-eviction state.
 5. Children arm `PR_SET_PDEATHSIG` (Linux) so a killed supervisor
    leaves no orphans; shutdown drains frontends first, then stops
    workers through their control queues. Crashed frontends restart with
    exponential backoff (1s doubling, capped at 16s) up to
    `frontend_max_restarts` (default 5) per frontend.
 
-## Consequences
+### REST listener design (shared socket, least-loaded accepting)
 
-- Frontend-bound throughput scales with `frontend_workers` (measured
-  ~1.9x at N=2 with a single worker owning the remaining bottleneck).
-- Batched single-request latency is unchanged at any frontend count,
-  and relocating the batcher measurably improves pooled batching
-  throughput on its own.
-- Model operations gain cross-process acknowledgement semantics;
-  frontend crashes auto-ack their pending slots so operations resolve
-  immediately.
-- The supervisor's control plane uses inherited multiprocessing pipes
-  (small, reliable messages); the ZeroMQ data plane stays peer-to-peer
-  with per-frontend reply routing.
-- Metrics rely on the existing Prometheus multiprocess mode: every
-  frontend's `/metrics` reports server-wide totals.
-
-## Amendment (2026-11-24): REST moved to a shared listener with
-least-loaded accepting
-
-The original decision placed REST on `SO_REUSEPORT` alongside gRPC.
-That is replaced for REST: the supervisor binds ONE listening socket
-and shares it by file descriptor with every frontend, and each
-frontend accepts cooperatively — publishing its open-connection count
-into a shared array and deferring (up to 5 ms) whenever a less loaded
-peer can take the connection.
+REST deliberately does not use `SO_REUSEPORT`: the supervisor binds ONE
+listening socket and shares it by file descriptor with every frontend,
+and each frontend accepts cooperatively — publishing its
+open-connection count into a shared array and deferring (up to 5 ms)
+whenever a less loaded peer can take the connection.
 
 - **Motivation**: the kernel's `SO_REUSEPORT` hash distributes
   connections blindly; under real client patterns (few source
@@ -113,3 +102,19 @@ peer can take the connection.
   (HTTP/2), so initial-assignment skew matters far less than for
   REST's per-connection model, and the grpcio Python API exposes no
   shared-socket mechanism (verified against the official wheels).
+
+## Consequences
+
+- Frontend-bound throughput scales with `frontend_workers` (measured
+  ~1.9x at N=2 with a single worker owning the remaining bottleneck).
+- Batched supervised throughput exceeds the direct-server placement
+  by 13-15% at `frontend_workers = 2..4` at identical CPU per request;
+  the least-in-flight dispatch keeps tails stable across the pool.
+- Model operations gain cross-process acknowledgement semantics;
+  frontend crashes auto-ack their pending slots so operations resolve
+  immediately.
+- The supervisor's control plane uses inherited multiprocessing pipes
+  (small, reliable messages); the ZeroMQ data plane stays peer-to-peer
+  with per-frontend reply routing.
+- Metrics rely on the existing Prometheus multiprocess mode: every
+  frontend's `/metrics` reports server-wide totals.

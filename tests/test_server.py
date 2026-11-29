@@ -195,7 +195,7 @@ async def test_repeated_stop_does_not_start_duplicate_cleanup(
         await server.stop()
 
 
-@pytest.mark.parametrize("frontend_workers", [0, 1, 2])
+@pytest.mark.parametrize("frontend_workers", [0, 2])
 async def test_bootstrap_payload_mode_per_topology(
     prometheus_registry, frontend_workers
 ):
@@ -277,12 +277,10 @@ def _parallel_stub(settings):
 async def test_pool_load_batched_wrapper_placement(
     prometheus_registry, frontend_workers
 ):
-    """A batched model's parallel wrapper gets the MAIN-process
-    batcher at frontend_workers=0 (the direct server — the previous
-    behaviour, restored); in the supervised topology
-    (frontend_workers>=1) the batcher lives in the worker, so the
-    main process must NOT wrap the parallel wrapper (one placement
-    only)."""
+    """A batched model's parallel wrapper gets the frontend-process
+    batcher at EVERY topology (the direct server's placement,
+    generalised to supervised mode — the worker never installs one,
+    so this is the only placement)."""
     from mlserver.batching import AdaptiveBatcher
 
     server, pool = _placement_server(frontend_workers=frontend_workers)
@@ -295,10 +293,7 @@ async def test_pool_load_batched_wrapper_placement(
     )
 
     assert loaded is wrapper
-    if frontend_workers == 0:
-        assert AdaptiveBatcher.get_batcher(wrapper) is not None
-    else:
-        assert AdaptiveBatcher.get_batcher(wrapper) is None
+    assert AdaptiveBatcher.get_batcher(wrapper) is not None
 
 
 @pytest.mark.parametrize("frontend_workers", [0, 2], ids=["direct", "multiple"])
@@ -352,15 +347,16 @@ async def test_direct_server_unload_chain_tears_batcher_down(prometheus_registry
     assert server._model_registry._on_model_unload[0] is unload_batching
 
 
-async def test_multiple_frontend_unload_chain_has_no_batcher_teardown(
+async def test_unload_chain_tears_down_batcher_at_every_topology(
     prometheus_registry,
 ):
-    """In the supervised topology the worker owns batcher teardown: the
-    main unload chain has no unload_batching."""
+    """The frontend owns batcher teardown at every topology: the
+    unload chain runs unload_batching while the wrapped instance is
+    still in hand."""
     from mlserver.batching import unload_batching
 
     server, _ = _placement_server(frontend_workers=2)
-    assert unload_batching not in server._model_registry._on_model_unload
+    assert unload_batching in server._model_registry._on_model_unload
 
 
 def test_freeze_startup_heap_moves_objects_to_permanent_generation():

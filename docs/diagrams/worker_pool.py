@@ -28,15 +28,18 @@ with Diagram(
     clients = Users("Inference Requests")
 
     with Cluster(
-        "Main Process (or a Frontend at frontend_workers >= 1)",
+        "Main Process (or a Frontend at frontend_workers >= 2)",
         graph_attr={"bgcolor": "#E8F4FD", "pencolor": "#4A90D9"},
     ):
         rest = FastAPI("REST :8080")
         grpc = Server("gRPC :8081")
         dataplane = Rack("DataPlane")
         parallel_model = Rack("ParallelModel\n(proxy)")
+        batcher = Rack(
+            "Adaptive Batcher\n(merges requests; the direct\nserver runs it here too)"
+        )
         dispatcher = Rack(
-            "Dispatcher\n(round-robin, or model-affine\nfor batched models)"
+            "Dispatcher\n(least-in-flight routing\nwithin each model's pool)"
         )
 
         with Cluster("IPC (parallel_inference_transport)"):
@@ -48,21 +51,21 @@ with Diagram(
     with Cluster(
         "Worker Process 1", graph_attr={"bgcolor": "#F0FFF0", "pencolor": "#7ED321"}
     ):
-        worker1_loop = Server("asyncio event loop\n(batching hooks live here)")
+        worker1_loop = Server("asyncio event loop")
         worker1_model = Rack("MLModel copy 1\n(sklearn / xgboost / ...)")
         worker1_metrics = Storage(".metrics/\n(Prometheus dir)")
 
     with Cluster(
         "Worker Process 2", graph_attr={"bgcolor": "#F0FFF0", "pencolor": "#7ED321"}
     ):
-        worker2_loop = Server("asyncio event loop\n(batching hooks live here)")
+        worker2_loop = Server("asyncio event loop")
         worker2_model = Rack("MLModel copy 2\n(sklearn / xgboost / ...)")
         worker2_metrics = Storage(".metrics/\n(Prometheus dir)")
 
     with Cluster(
         "Worker Process N", graph_attr={"bgcolor": "#F0FFF0", "pencolor": "#7ED321"}
     ):
-        worker3_loop = Server("asyncio event loop\n(batching hooks live here)")
+        worker3_loop = Server("asyncio event loop")
         worker3_model = Rack("MLModel copy N\n(sklearn / xgboost / ...)")
         worker3_metrics = Storage(".metrics/\n(Prometheus dir)")
 
@@ -74,9 +77,11 @@ with Diagram(
     rest >> Edge(color="#4A90D9") >> dataplane
     grpc >> Edge(color="#2C5F8A") >> dataplane
 
-    # DataPlane → ParallelModel → Dispatcher
+    # DataPlane → ParallelModel → Dispatcher (batched models via the batcher)
     dataplane >> Edge(label="infer()", color="#7ED321") >> parallel_model
+    parallel_model >> Edge(label="predict()", color="#7ED321") >> batcher
     parallel_model >> Edge(label="predict()", color="#7ED321") >> dispatcher
+    batcher >> Edge(label="formed batches", color="#7D3C98") >> dispatcher
 
     # Dispatcher → request channels
     (
@@ -90,7 +95,7 @@ with Diagram(
     req_channel >> Edge(label="dequeue", color="#F5A623") >> worker2_loop
     req_channel >> Edge(label="dequeue", color="#F5A623") >> worker3_loop
 
-    # Workers process (batching hooks wrap the model here)
+    # Workers execute the model
     worker1_loop >> Edge(color="#7ED321") >> worker1_model
     worker2_loop >> Edge(color="#7ED321") >> worker2_model
     worker3_loop >> Edge(color="#7ED321") >> worker3_model

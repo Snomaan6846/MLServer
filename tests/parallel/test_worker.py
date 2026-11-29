@@ -160,36 +160,13 @@ def _worker_registry_hooks(frontend_workers: int):
     return worker._model_registry
 
 
-def test_worker_skips_batcher_at_direct_server():
-    """At frontend_workers=0 (the direct server) the batcher stays in
-    the main process (the previous behaviour): the worker must NOT
-    install batching hooks — exactly one placement, selected by the
-    topology."""
+def test_worker_never_installs_batcher():
+    """The batcher runs in the frontend processes for every topology
+    (the main process at frontend_workers=0), so the worker's registry
+    never installs batching hooks."""
     from mlserver.batching import load_batching, unload_batching
 
-    registry = _worker_registry_hooks(frontend_workers=0)
-    assert load_batching not in registry._on_model_load
-    assert unload_batching not in registry._on_model_unload
-
-
-def test_worker_installs_batcher_at_single_supervised_frontend():
-    """At frontend_workers=1 (one supervised frontend) the worker's
-    registry installs the batcher: supervised frontends never host
-    models, so the worker is the batcher's only correct home even at
-    the minimum supervised scale."""
-    from mlserver.batching import load_batching, unload_batching
-
-    registry = _worker_registry_hooks(frontend_workers=1)
-    assert load_batching in registry._on_model_load
-    assert unload_batching in registry._on_model_unload
-
-
-def test_worker_installs_batcher_at_multiple_frontends():
-    """In the supervised topology the worker's registry installs the
-    batcher so ONE batcher in the shared worker sees the model's full
-    traffic rate regardless of the frontend count."""
-    from mlserver.batching import load_batching, unload_batching
-
-    registry = _worker_registry_hooks(frontend_workers=2)
-    assert load_batching in registry._on_model_load
-    assert unload_batching in registry._on_model_unload
+    for frontend_workers in (0, 2):
+        registry = _worker_registry_hooks(frontend_workers=frontend_workers)
+        assert load_batching not in registry._on_model_load
+        assert unload_batching not in registry._on_model_unload

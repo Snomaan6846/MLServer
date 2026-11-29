@@ -51,10 +51,12 @@ through two main parameters:
 The batcher always runs next to the model it wraps:
 
 - With [parallel inference](./parallel-inference.md) enabled (the
-  default), the batcher lives in the **inference workers**. Batch
-  formation sees the full traffic rate for a model regardless of how
-  many frontend processes receive requests, and the merged prediction
-  runs on the worker's own process.
+  default), the batcher lives in the **frontend processes** (the main
+  process at `frontend_workers = 0`). Each frontend's batcher merges
+  the requests it receives and dispatches the formed batch to the
+  least-busy inference worker, so batch execution spreads across the
+  whole pool. With multiple frontends, each batcher sees its own
+  frontend's traffic.
 - Without parallel inference (`parallel_workers = 0`), the batcher runs
   in the main MLServer process alongside the model.
 

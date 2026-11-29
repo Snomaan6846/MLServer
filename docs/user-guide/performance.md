@@ -33,7 +33,6 @@ root of the model repository. They can also be set with environment variables.
 | `parallel_inference_transport` | `"queue"` | `MLSERVER_PARALLEL_INFERENCE_TRANSPORT` |
 | `frontend_workers` | `0` | `MLSERVER_FRONTEND_WORKERS` |
 | `frontend_max_restarts` | `5` | `MLSERVER_FRONTEND_MAX_RESTARTS` |
-| `parallel_routing_rotation` | `1.0` | `MLSERVER_PARALLEL_ROUTING_ROTATION` |
 | `inference_timeout` | `null` (unbounded) | `MLSERVER_INFERENCE_TIMEOUT` |
 
 For example, the following enables all four options with two worker processes:

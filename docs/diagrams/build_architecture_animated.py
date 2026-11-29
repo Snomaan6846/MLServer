@@ -1,7 +1,7 @@
 """
 Build the animated MLServer Software Architecture diagram as a self-contained HTML file.
 
-Shows the internal component perspective at frontend_workers >= 1: N frontend
+Shows the internal component perspective at frontend_workers >= 2: N frontend
 processes (REST, gRPC, metrics, DataPlane, middleware, dispatcher) on
 REST through a shared listening socket (least-loaded accepting), gRPC via
 SO_REUSEPORT, the supervisor process owning the shared inference pool and
@@ -212,7 +212,8 @@ html = f"""<!DOCTYPE html>
   {box("DataPlane", 355, 230, 135, 50, "#4B9A1E", "Inference Orchestration")}
   {box("Metrics", 195, 295, 130, 50, "#D4880F", ":8082 · Prometheus")}
   {box("Middleware", 355, 295, 135, 50, "#4B9A1E", "CloudEvents · Hooks")}
-  {box("Dispatcher", 355, 360, 135, 50, "#4B9A1E", "round-robin · model-affine")}
+  {box("Adaptive Batcher", 195, 360, 130, 50, "#7D3C98", "merges · dispatches batches")}
+  {box("Dispatcher", 355, 360, 135, 50, "#4B9A1E", "least-in-flight · per-pool")}
 
   <!-- ═══════════════════════════════════════════════════════ -->
   <!--  SUPERVISOR PROCESS                                    -->
@@ -234,8 +235,8 @@ html = f"""<!DOCTYPE html>
   <text x="690" y="152" class="cluster-note">owned by the supervisor's pool</text>
 
   {box("Worker Processes", 580, 165, 220, 50, "#C0392B", "multiprocessing")}
-  {box("Worker Registry", 580, 230, 220, 50, "#7D3C98", "batching hooks installed")}
-  {box("Adaptive Batcher", 580, 295, 220, 50, "#7D3C98", "lives next to the model")}
+  {box("Worker Registry", 580, 230, 220, 50, "#7D3C98", "per-version model state")}
+  {box("Model Execution", 580, 295, 220, 50, "#C0392B", "MLModel copies · predict")}
   {box("Codec Pipeline", 580, 360, 220, 50, "#117A65", "ndarray-native")}
 
   <!-- ═══════════════════════════════════════════════════════ -->

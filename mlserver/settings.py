@@ -534,13 +534,15 @@ class Settings(BaseSettings):
     """Number of frontend processes serving REST and gRPC traffic.
 
     0 (the default) runs a single direct server process with no
-    supervisor. Any value >= 1 spawns that many frontend processes
+    supervisor. Any value >= 2 spawns that many frontend processes
     under a supervisor, each running the full server stack (REST +
     gRPC) on the same ports (SO_REUSEPORT), with the inference pool
     workers shared across all frontends via the ZeroMQ transport.
     The scale reads like ``parallel_workers``: 0 bypasses the
-    mechanism, N runs N instances of it.
-    Any value >= 1 requires ``parallel_inference_transport="zmq"``
+    mechanism, N runs N instances of it. 1 is rejected: a single
+    frontend runs the supervisor and control plane with zero frontend
+    parallelism, so there is nothing to scale.
+    Any value >= 2 requires ``parallel_inference_transport="zmq"``
     and ``parallel_workers >= 1``. Default 0 keeps the single-process
     behaviour exactly as before.
     """
@@ -570,18 +572,6 @@ class Settings(BaseSettings):
     differs from the default widened form — enable only if consumers
     compare parsed values, not response text. Default False keeps the
     wire byte-identical to the list-based pipeline."""
-
-    parallel_routing_rotation: float = Field(default=1.0, ge=0)
-    """Seconds between rotations of model-affine worker routing.
-
-    Batched models (``max_batch_size > 1`` and ``max_batch_time > 0``)
-    route all requests for a model to a single worker so its batcher
-    sees the full traffic rate; the assignment rotates across workers
-    over time to preserve execution spread. Models without batching
-    keep round-robin routing. Set to 0 to pin assignments statically.
-    Keep this at least a few times larger than ``max_batch_time`` so
-    batch windows are not fragmented across rotation boundaries.
-    """
 
     model_operation_timeout: float = Field(
         default=DEFAULT_MODEL_OPERATION_TIMEOUT, gt=0
@@ -762,6 +752,15 @@ class Settings(BaseSettings):
                 "parallel_workers >= 1 (without a shared inference pool, "
                 "each frontend process would load its own copy of every "
                 "model)"
+            )
+        # the supervised topology exists to parallelise the frontend;
+        # a single frontend runs it without any parallelism
+        if self.frontend_workers == 1:
+            raise ValueError(
+                "frontend_workers must be 0 (the default, direct "
+                "server) or >= 2 (parallel frontends): a value of 1 "
+                "runs the supervisor and control plane without any "
+                "frontend parallelism."
             )
         return self
 

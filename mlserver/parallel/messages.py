@@ -12,7 +12,6 @@ from ..settings import ModelSettings
 class ModelUpdateType(IntEnum):
     Load = 1
     Unload = 2
-    Cancel = 3
 
 
 class Message(BaseModel):
@@ -53,9 +52,6 @@ class ModelUpdateMessage(Message):
     update_type: ModelUpdateType
     serialised_model_settings: str
     rollback: bool = False
-    # For Cancel updates: the dispatched request id to evict from the
-    # worker-side batcher queue.
-    request_id: str | None = None
 
     def __init__(self, *args, **kwargs):
         model_settings = kwargs.pop("model_settings", None)

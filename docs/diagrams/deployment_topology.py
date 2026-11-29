@@ -1,6 +1,6 @@
 """MLServer Production Deployment Topology on Kubernetes.
 
-Shows the pod layout at frontend_workers >= 1: a supervisor process
+Shows the pod layout at frontend_workers >= 2: a supervisor process
 owning the shared inference pool, N frontend processes accepting
 REST through a shared listening socket (least-loaded accepting), gRPC and
 metrics via SO_REUSEPORT on the same ports, and the

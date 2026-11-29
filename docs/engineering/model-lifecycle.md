@@ -210,8 +210,9 @@ rely on safe retirement of all previously accepted requests.
 Inference requests themselves wait for their reply without a deadline by default
 (matching unbounded model execution times). The opt-in `inference_timeout`
 setting bounds that wait per request: expiry fails the request (HTTP 504 on
-REST), clears the pending dispatcher entry and evicts the queued request from
-the worker-side batcher. It complements — and is deliberately independent of —
+REST) and clears the pending dispatcher entry (a queued request is evicted
+from the frontend batcher by its own response-future cancellation). It
+complements — and is deliberately independent of —
 `model_operation_timeout` (lifecycle operations) and `worker_start_timeout`
 (worker initialization and replay).
 

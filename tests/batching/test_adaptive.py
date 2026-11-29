@@ -371,30 +371,7 @@ async def test_queue_request_cleans_up_when_monitor_raises(
     adaptive_batcher: AdaptiveBatcher, inference_request: InferenceRequest, mocker
 ):
     """A metrics failure during admission must not leak the response
-    future or the external-id mapping (the monitor runs inside the
-    admission try)."""
-    from mlserver.batching.adaptive import _CurrentDispatchId
-
-    mocker.patch.object(
-        adaptive_batcher,
-        "_batch_queue_monitor",
-        side_effect=RuntimeError("no model context"),
-    )
-    token = _CurrentDispatchId.set("ext-monitor-1")
-    try:
-        with pytest.raises(RuntimeError):
-            await adaptive_batcher._queue_request(inference_request)
-        assert adaptive_batcher._async_responses == {}
-        assert adaptive_batcher._external_ids == {}
-    finally:
-        _CurrentDispatchId.reset(token)
-
-
-async def test_queue_request_monitor_failure_without_external_id(
-    adaptive_batcher: AdaptiveBatcher, inference_request: InferenceRequest, mocker
-):
-    """The same failure with no external dispatch id cleans up without
-    touching the (empty) external-id map."""
+    future (the monitor runs inside the admission try)."""
     mocker.patch.object(
         adaptive_batcher,
         "_batch_queue_monitor",
@@ -403,7 +380,6 @@ async def test_queue_request_monitor_failure_without_external_id(
     with pytest.raises(RuntimeError):
         await adaptive_batcher._queue_request(inference_request)
     assert adaptive_batcher._async_responses == {}
-    assert adaptive_batcher._external_ids == {}
 
 
 async def test_queue_request_success_registers_future(

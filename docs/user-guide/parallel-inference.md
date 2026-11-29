@@ -99,7 +99,7 @@ processes while keeping a single copy of every model in memory.
 
 At `frontend_workers = 0` (the default) nothing changes: MLServer runs
 as a single process exactly as before.
-At `N >= 1`, a supervisor process:
+At `N >= 2`, a supervisor process:
 
 - spawns `N` frontend processes, all serving gRPC on the same port
   (`SO_REUSEPORT`) and REST through a single listening socket shared
@@ -137,12 +137,19 @@ flowchart TB
 
 ### Requirements and behaviour
 
+- `frontend_workers` must be `0` (the default, direct server) or
+  `>= 2` (parallel frontends); `1` is rejected at startup — the
+  supervised topology runs a supervisor process and control plane, and
+  a single frontend provides no parallelism for them.
 - Requires `parallel_workers >= 1` and
   `parallel_inference_transport = "zmq"` (validated at startup; the
   queue transport is parent-child and cannot be shared).
-- Adaptive batching is unaffected: batchers live in the inference
-  workers, so batch formation always sees the full traffic rate for a
-  model no matter how many frontends receive the requests.
+- Adaptive batching runs in the frontend processes: each frontend's
+  batcher merges the requests it receives, then dispatches the formed
+  batch to the least-loaded worker. `rest_worker_json` /
+  `rest_worker_binary` compose with adaptive batching: the raw worker
+  path only applies to models without batching, so batched requests
+  always parse in the frontend and reach its batcher.
 - Each frontend exposes the same `/metrics` endpoint backed by
   [Prometheus multiprocess mode](./metrics.md); scraping any frontend
   reports server-wide totals.
@@ -185,7 +192,7 @@ The `frontend_workers` field of the `settings.json` file (or the
 frontend processes.
 The expected values are:
 
-- `N`, where `N >= 1`, enables the multi-process topology described
+- `N`, where `N >= 2`, enables the multi-process topology described
   above (`N` is capped at `64`); any such value requires the `zmq`
   transport and `parallel_workers >= 1`.
 - `0` (the default) keeps the original single-process behaviour: a
@@ -199,19 +206,4 @@ that samples a single gRPC connection still lands on one frontend at
 a time (gRPC keeps kernel-level port balancing) — a degraded frontend
 is only visible
 to a fraction of probes, so probe repeatedly or through a load
-balancer that spreads connections. And batched models rotate their
-dedicated worker every `parallel_routing_rotation` seconds (default
-1.0) to keep execution spread, so a batch window can straddle a
-rotation boundary during worker failure recovery.
-
-### `parallel_routing_rotation`
-
-Batched models (see [Adaptive Batching](./adaptive-batching.md)) route
-all requests for a model to a single worker so that its batcher sees
-the full traffic rate; the assignment rotates across workers over time
-to preserve execution spread.
-`parallel_routing_rotation` (seconds, default `1.0`) controls the
-rotation period; `0` pins assignments statically.
-Keep this at least a few times larger than the model's `max_batch_time`
-so batch windows are not fragmented across rotation boundaries.
-Models without batching always use round-robin routing.
+balancer that spreads connections.

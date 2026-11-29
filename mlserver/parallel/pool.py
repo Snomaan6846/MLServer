@@ -149,8 +149,6 @@ class InferencePool:
         self._env = env
         self._pool_gid = pool_gid
         self._workers: dict[int, Worker] = {}
-        # Refcount of loaded model versions whose batcher runs in workers.
-        self._batched_names: dict[tuple[str, str], int] = {}
         # Acquisition owners are distinct from registered/routable workers.
         # Close and SIGCHLD must see them before dispatch can safely use them.
         self._starting_workers: dict[int, Worker] = {}
@@ -261,7 +259,6 @@ class InferencePool:
             self._responses,
             model_operation_timeout=self._settings.model_operation_timeout,
             worker_start_timeout=self._settings.worker_start_timeout,
-            routing_rotation=self._settings.parallel_routing_rotation,
             inference_timeout=self._settings.inference_timeout,
         )
         self._dispatcher.start()
@@ -302,63 +299,6 @@ class InferencePool:
                 await hook(worker)
             except Exception:
                 logger.exception("Worker-ready hook failed; continuing")
-
-    def _track_batched(
-        self,
-        model_settings: ModelSettings,
-        loaded: bool,
-        version: str | None = None,
-    ) -> None:
-        """Keep the dispatcher's batched-model set in sync with loads.
-
-        Routing is per (name, version) — the same key the dispatcher's
-        sticky routing uses. A refcount keeps mixed-version loads (one
-        batched, one not) correct within each version key.
-
-        At frontend_workers == 0 (the direct server) the batcher runs
-        in the main process (the previous behaviour): requests are
-        already merged before dispatch, and sticky routing would send
-        every batch to one worker — round-robin is correct there. Only
-        the supervised topology (batcher in the worker) needs the
-        affinity mark.
-        """
-        batched = (
-            model_settings.max_batch_size > 1 and model_settings.max_batch_time > 0
-        )
-        if not batched:
-            return
-        if self._settings.frontend_workers == 0:
-            # Direct server: the main-process batcher merges before
-            # dispatch; the dispatcher should round-robin the merged
-            # batches across all workers.
-            return
-        resolved_version = version or model_settings.version or ""
-        key = (model_settings.name, resolved_version)
-        count = self._batched_names.get(key, 0) + (1 if loaded else -1)
-        if count > 0:
-            self._batched_names[key] = count
-            self._dispatcher.set_model_batched(
-                model_settings.name, True, resolved_version
-            )
-        else:
-            self._batched_names.pop(key, None)
-            self._dispatcher.set_model_batched(
-                model_settings.name, False, resolved_version
-            )
-
-    @property
-    def pool_gid(self) -> str | None:
-        return self._pool_gid
-
-    @property
-    def name(self) -> str:
-        if self.env_hash:
-            return f"inference pool with hash '{self.env_hash}'"
-
-        if self._pool_gid:
-            return f"inference pool with GID '{self._pool_gid}'"
-
-        return "default inference pool"
 
     def tracks_pid(self, pid: int) -> bool:
         """Whether pid is a worker of this pool in any lifecycle state.
@@ -709,11 +649,6 @@ class InferencePool:
         # every live worker acknowledges preparation.
         prepared: ModelUpdateMessage | None = None
         parallel_model: ParallelModel | None = None
-        # Whether THIS load acquired the dispatcher's batch affinity:
-        # the failure path must only reverse what it acquired, or a
-        # worker error while preparing a second version would disable
-        # the first version's affinity.
-        affinity_acquired = False
         try:
             load_message = ModelUpdateMessage(
                 update_type=ModelUpdateType.Load,
@@ -721,8 +656,6 @@ class InferencePool:
                 rollback=reload,
             )
             await self._dispatch_owned(load_message)
-            self._track_batched(model.settings, True)
-            affinity_acquired = True
             prepared = load_message
             if self._closing:
                 raise InferencePoolUnavailable(self.name)
@@ -745,13 +678,6 @@ class InferencePool:
             return parallel_model
         except (Exception, asyncio.CancelledError):
             self._retire(model)
-            # The load is abandoned: undo the dispatcher's batch
-            # affinity only if this load acquired it — a failure before
-            # the increment (e.g. a worker error during preparation of
-            # a second version) must not disable a committed version's
-            # affinity.
-            if affinity_acquired:
-                self._track_batched(model.settings, False)
             if prepared is not None and not self._closing:
                 # Worker preparation succeeded, but wrapper construction or
                 # frontend staging did not transfer ownership. Ordinary unload
@@ -766,6 +692,20 @@ class InferencePool:
         future = self._staged.pop(model, None)
         if future is not None and not future.done():
             future.set_result(None)
+
+    @property
+    def pool_gid(self) -> str | None:
+        return self._pool_gid
+
+    @property
+    def name(self) -> str:
+        if self.env_hash:
+            return f"inference pool with hash '{self.env_hash}'"
+
+        if self._pool_gid:
+            return f"inference pool with GID '{self._pool_gid}'"
+
+        return "default inference pool"
 
     def _commit_model(self, model: ParallelModel, reload: bool) -> None:
         if self._closing:
@@ -846,7 +786,6 @@ class InferencePool:
         # The decrement runs exactly once here, whether the dispatch
         # confirms immediately or recovery settles it later, and never
         # touches a replacement's own affinity (acquired at its load).
-        self._track_batched(model.settings, False)
         unload_message = ModelUpdateMessage(
             update_type=ModelUpdateType.Unload,
             model_settings=model.settings,  # type: ignore
@@ -906,11 +845,11 @@ class InferencePool:
         # through failed loads). For a failed UNLOAD the model stays
         # registered while some workers may have removed it, so its
         # own requests can fail intermittently — a deliberate
-        # trade-off: the blast radius stays on the failing model, and
-        # the pre-fix alternative was strictly worse (an
-        # unacknowledged unload's recovery preserves the failure, so
-        # the quarantine would never release — the whole pool stayed
-        # dark until close). The rollback unload below still runs for
+        # trade-off: the blast radius stays on the failing model,
+        # while quarantining on a failed unload would deadlock the
+        # pool (an unacknowledged unload's recovery preserves the
+        # failure, so the quarantine would never release — the whole
+        # pool would stay dark until close). The rollback unload below still runs for
         # loads: on a multi-worker pool another worker may hold a
         # staged instance. Unknown-state failures — a worker stop, a
         # transport error, a frontend deadline with the dispatch still

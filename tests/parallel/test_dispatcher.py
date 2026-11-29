@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 import threading
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 from typing import cast
 
 from mlserver.types import InferenceResponse
@@ -80,30 +80,12 @@ async def test_inference_timeout_bounds_dropped_reply(
     worker_pid = 1234
     worker = cast(Worker, Mock(spec=Worker, pid=worker_pid))
     dispatcher.on_worker_ready(worker)
-    # The cancel handler is the worker-side batcher eviction: a timed
-    # out request must be evicted instead of computing a response
-    # nobody waits for.
-    evictions: list[tuple] = []
-
-    def cancel_handler(model_name, request_id, pid, model_version):
-        evictions.append((model_name, request_id, pid, model_version))
-
-    dispatcher.set_cancel_handler(cancel_handler)
     try:
         with pytest.raises(InferenceTimeoutError):
             await dispatcher.dispatch_request(inference_request_message)
         # The pending entry is cleared: a late reply resolves to no
         # waiter instead of accumulating leaked futures.
         assert inference_request_message.id not in dispatcher._async_responses._futures
-        # The queued request was evicted from its worker-side batcher.
-        assert evictions == [
-            (
-                inference_request_message.model_name,
-                inference_request_message.id,
-                worker_pid,
-                inference_request_message.model_version,
-            )
-        ]
         # A late reply (the worker computed it anyway, or the response
         # was only delayed) resolves to no waiter: no crash, no
         # unhandled-error warning, no leaked future.
@@ -582,212 +564,9 @@ async def test_cancel_after_response_resolution_is_queued():
         loop.set_exception_handler(previous)
 
 
-def test_sticky_routing_batches_model_to_one_worker(dispatcher: Dispatcher):
-    """A batched model routes to a single worker so its worker-side
-    batcher sees the full traffic rate."""
-    # Rotation off: the fixture's dispatcher carries the default
-    # parallel_routing_rotation, and ten selections spanning a rotation
-    # boundary would legitimately return two workers. Time-based
-    # rotation has its own dedicated test.
-    dispatcher._routing_rotation = 0
-    dispatcher.set_model_batched("batched-model", True)
-    workers = {dispatcher._get_worker("batched-model") for _ in range(10)}
-    assert len(workers) == 1
-
-
-def test_non_batched_model_round_robins(dispatcher: Dispatcher):
-    """Models without batching keep execution spread across workers."""
-    dispatcher.set_model_batched("batched-model", True)
-    seen = {dispatcher._get_worker("plain-model")[1] for _ in range(10)}
-    assert len(seen) > 1
-
-
 def test_unknown_models_round_robin(dispatcher: Dispatcher):
     seen = {dispatcher._get_worker("unknown-model")[1] for _ in range(10)}
     assert len(seen) > 1
-
-
-def test_sticky_routing_static_when_rotation_disabled(dispatcher: Dispatcher):
-    """rotation=0 pins the assignment permanently."""
-    dispatcher._routing_rotation = 0
-    dispatcher.set_model_batched("batched-model", True)
-    first = dispatcher._get_worker("batched-model")
-    assert dispatcher._get_worker("batched-model") == first
-
-
-def test_sticky_routing_rotates_over_time(mocker):
-    """The assignment advances across rotation windows."""
-    import multiprocessing
-
-    dispatcher = Dispatcher({}, multiprocessing.Queue(), routing_rotation=1.0)
-    for pid in (11, 22, 33):
-        worker = Mock(spec=Worker)
-        worker.pid = pid
-        dispatcher.on_worker_ready(worker)
-    dispatcher.set_model_batched("batched-model", True)
-    mocker.patch(
-        "mlserver.parallel.dispatcher.time.time",
-        side_effect=[1000.0, 2000.0, 3000.0],
-    )
-    seen = {dispatcher._get_worker("batched-model")[1] for _ in range(3)}
-    assert len(seen) > 1
-
-
-def test_sticky_routing_tiny_rotation_degrades_to_static(mocker):
-    """A rotation period so small the time quotient overflows the float
-    range (1e-310) must degrade to static routing, not raise
-    OverflowError on every request."""
-    import multiprocessing
-
-    dispatcher = Dispatcher({}, multiprocessing.Queue(), routing_rotation=1e-310)
-    for pid in (11, 22, 33):
-        worker = Mock(spec=Worker)
-        worker.pid = pid
-        dispatcher.on_worker_ready(worker)
-    dispatcher.set_model_batched("batched-model", True)
-
-    # Must not raise; and the degraded assignment is stable.
-    first = dispatcher._get_worker("batched-model")
-    assert dispatcher._get_worker("batched-model") == first
-
-
-def test_sticky_routing_precision_boundary_is_static(mocker):
-    """A quotient just beyond 2**53 cannot advance (float integer
-    precision is exhausted): it behaves as static routing. Proven
-    against the rotation-disabled selection — at this timestamp an
-    unguarded int(quotient) conversion would select a DIFFERENT pid
-    (digest%3 selects 33; digest+int(quotient) selects 22), so the
-    test catches the guard's removal."""
-    import multiprocessing
-
-    dispatcher = Dispatcher({}, multiprocessing.Queue(), routing_rotation=1e-6)
-    for pid in (11, 22, 33):
-        worker = Mock(spec=Worker)
-        worker.pid = pid
-        dispatcher.on_worker_ready(worker)
-    dispatcher.set_model_batched("batched-model", True)
-    # time.time() mocked so time/period lands past 2**53.
-    mocker.patch(
-        "mlserver.parallel.dispatcher.time.time",
-        return_value=2**54,
-    )
-    guarded = dispatcher._get_worker("batched-model")[1]
-    # The same selection a rotation-disabled dispatcher makes.
-    dispatcher._routing_rotation = 0
-    static_pid = dispatcher._get_worker("batched-model")[1]
-    assert guarded == static_pid == 33
-
-
-def test_sticky_routing_single_worker_always_wins(dispatcher: Dispatcher):
-    """W=1: the only worker is chosen regardless of batching."""
-    import multiprocessing
-
-    single = Dispatcher({}, multiprocessing.Queue())
-    worker = Mock(spec=Worker)
-    worker.pid = 4242
-    single.on_worker_ready(worker)
-    single.set_model_batched("batched-model", True)
-    assert single._get_worker("batched-model")[1] == 4242
-
-
-def test_set_model_batched_is_idempotent(dispatcher: Dispatcher):
-    dispatcher.set_model_batched("m", True)
-    dispatcher.set_model_batched("m", True)
-    assert ("m", "") in dispatcher._batched_models
-    dispatcher.set_model_batched("m", False)
-    assert ("m", "") not in dispatcher._batched_models
-
-
-async def test_frontend_id_stamped_on_dispatch(dispatcher: Dispatcher, mocker):
-    """The dispatcher stamps its frontend id so replies route back to
-    the dispatching frontend's reply endpoint."""
-    import asyncio
-
-    dispatcher._frontend_id = 7
-
-    # Capture the message at the transport boundary: the stamp must be
-    # on the outgoing request, not just on dispatcher state.
-    # Record the frontend_id VALUE at the send boundary, not the
-    # mutable message object: a stamp applied after send would
-    # otherwise pass the assertion.
-    sent_ids: list[int] = []
-
-    async def capturing_send(worker, message):
-        sent_ids.append(message.frontend_id)
-        # No response: the dispatch stays pending so the stamp can be
-        # asserted on the captured outgoing message.
-
-    transport = Mock()
-    transport.send = capturing_send
-    transport.close = AsyncMock()
-    transport.forget_worker = Mock()
-    dispatcher._transport = transport
-
-    request = ModelRequestMessage(model_name="sum-model", method_name="predict")
-    task = asyncio.create_task(dispatcher.dispatch_request(request))
-    # Let the dispatch reach the transport (a response never arrives in
-    # this test; the stamp is asserted on the captured message).
-    for _ in range(100):
-        if sent_ids:
-            break
-        await asyncio.sleep(0.01)
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        # The dispatch was pending on its response — the expected
-        # outcome. Any other exception (a dispatch that raised after
-        # sending) propagates and fails the test.
-        pass
-
-    assert sent_ids, "no message reached the transport boundary"
-    assert sent_ids[0] == 7
-
-
-async def test_cancel_handler_fires_on_caller_cancellation(mocker):
-    """A cancelled dispatch notifies the topology's cancel hook so the
-    queued request can be evicted from its worker-side batcher."""
-    import multiprocessing
-
-    dispatcher = Dispatcher({}, multiprocessing.Queue())
-    worker = Mock(spec=Worker)
-    worker.pid = 77
-    dispatcher.on_worker_ready(worker)
-
-    cancelled = mocker.MagicMock()
-    dispatcher.set_cancel_handler(cancelled)
-
-    # A response that never arrives keeps the dispatch pending; the
-    # entry event proves the dispatch reached the response wait before
-    # the cancellation (separating that from a cancel landing during
-    # the send, which exercises a different notify path).
-    entered_wait = asyncio.Event()
-
-    async def hang(*args, **kwargs):
-        entered_wait.set()
-        await asyncio.Event().wait()
-
-    mocker.patch.object(dispatcher._async_responses, "_wait", side_effect=hang)
-    mocker.patch.object(
-        dispatcher._async_responses, "_schedule", return_value=asyncio.Future()
-    )
-    dispatcher._transport = Mock()
-    dispatcher._transport.send = AsyncMock()
-
-    request = ModelRequestMessage(model_name="cancel-model", method_name="predict")
-    task = asyncio.create_task(dispatcher.dispatch_request(request))
-    await asyncio.wait_for(entered_wait.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    cancelled.assert_called_once_with("cancel-model", request.id, 77, None)
-
-
-# ============================================================================
-# Pool-partitioned routing: workers of one pool never serve another pool's
-# models (multi-pool shared topology).
-# ============================================================================
 
 
 def _pool_worker(pid: int) -> Mock:
@@ -853,26 +632,6 @@ async def test_untagged_model_routes_to_untagged_workers(responses):
     assert selected == {101, 102}
 
 
-async def test_sticky_routing_partitions_by_pool(responses):
-    dispatcher = Dispatcher({}, responses)
-    await _register_pool_worker(dispatcher, 101)
-    await _register_pool_worker(dispatcher, 102)
-    await _register_pool_worker(dispatcher, 201, "abc")
-    await _register_pool_worker(dispatcher, 202, "abc")
-    dispatcher.set_model_batched("batched-env-model", True)
-    dispatcher.set_model_pool("batched-env-model", "abc")
-
-    selected = set()
-    for _ in range(5):
-        _, pid = dispatcher._get_worker("batched-env-model")
-        selected.add(pid)
-
-    # Sticky selection is stable and confined to the model's pool, even
-    # though default-pool workers are also ready.
-    assert len(selected) == 1
-    assert selected <= {201, 202}
-
-
 async def test_worker_stop_keeps_other_pools_routing(responses):
     dispatcher = Dispatcher({}, responses)
     stopped = await _register_pool_worker(dispatcher, 201, "abc")
@@ -931,30 +690,6 @@ async def test_version_partitions_route_independently(responses):
     dispatcher.set_model_pool("m", None, None)
     _, pid = dispatcher._get_worker("m", None)
     assert pid == 101
-
-
-async def test_version_partition_sticky_scoping(responses):
-    """Sticky (batched) selection is confined to the version's pool."""
-    dispatcher = Dispatcher({}, responses)
-    await _register_pool_worker(dispatcher, 101)
-    await _register_pool_worker(dispatcher, 102)
-    await _register_pool_worker(dispatcher, 201, "poolB")
-    await _register_pool_worker(dispatcher, 202, "poolB")
-    dispatcher.set_model_batched("m", True, "v2")
-    dispatcher.set_model_pool("m", "poolB", "v2")
-
-    selected = set()
-    for _ in range(5):
-        _, pid = dispatcher._get_worker("m", "v2")
-        selected.add(pid)
-    assert len(selected) == 1
-    assert selected <= {201, 202}
-
-
-# ============================================================================
-# Pool quarantine: routing to a recovering pool pauses without dropping
-# worker registration (in-flight responses may still arrive).
-# ============================================================================
 
 
 async def test_quarantine_pool_pauses_only_that_pool(responses):
@@ -1045,26 +780,9 @@ async def test_quarantine_pool_is_idempotent(responses):
     assert dispatcher._pool_pids.get(None) == [101]
 
 
-def test_sticky_routing_moves_off_dead_worker(dispatcher: Dispatcher):
-    """A batched model's sticky worker dying must move its routing to
-    a live worker: a dead sticky target would send every subsequent
-    batch to a worker that no longer exists."""
-
-    dispatcher._routing_rotation = 0
-    dispatcher.set_model_batched("batched-model", True)
-
-    first, first_pid = dispatcher._get_worker("batched-model")
-    # The sticky target dies (crash or pool stop).
-    dispatcher.on_worker_stop(first, -9)
-
-    for _ in range(10):
-        worker, pid = dispatcher._get_worker("batched-model")
-        assert pid != first_pid
-
-
 def _dispatcher_with_workers(pids):
     """A bare dispatcher with mock workers registered (no event loop
-    needed — mirrors the sticky-routing tests above)."""
+    needed)."""
     import multiprocessing
 
     dispatcher = Dispatcher({}, multiprocessing.Queue())
@@ -1085,8 +803,8 @@ def _set_inflight(dispatcher: Dispatcher, worker, *message_ids: str):
 
 def test_least_inflight_prefers_idle_worker():
     """A loaded worker is skipped in favour of an idle one (nginx
-    least_conn semantics) — the REG-2 mechanism: pure round-robin
-    piles requests onto an already-busy worker and inflates tails."""
+    least_conn semantics): pure round-robin would pile requests onto
+    an already-busy worker and inflate tails."""
     dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
     _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
     _set_inflight(dispatcher, workers[22], "m4")
@@ -1096,8 +814,8 @@ def test_least_inflight_prefers_idle_worker():
 
 def test_least_inflight_beats_round_robin():
     """The worker round-robin would pick next must be skipped when it
-    is the most loaded — this is exactly the cell where pure RR (the
-    pre-fix behaviour) queues onto a busy worker."""
+    is the most loaded — exactly the cell where pure round-robin
+    queues onto a busy worker."""
     dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
     # Exhaust one full RR rotation while all workers are idle, so the
     # next RR candidate is deterministic (pid 11 again).
@@ -1129,20 +847,6 @@ def test_least_inflight_single_worker():
     _set_inflight(dispatcher, workers[11], "m1", "m2")
 
     assert dispatcher._get_worker("plain-model")[1] == 11
-
-
-def test_least_inflight_batched_model_keeps_sticky_concentration():
-    """Batched models bypass least-in-flight: their traffic must stay
-    concentrated on one worker so the worker-side batcher sees the
-    full rate (the REG-10 architecture invariant)."""
-    dispatcher, workers = _dispatcher_with_workers((11, 22, 33))
-    dispatcher._routing_rotation = 0
-    dispatcher.set_model_batched("batched-model", True)
-    # Even with wildly uneven load, the sticky path must not scatter.
-    _set_inflight(dispatcher, workers[11], "m1", "m2", "m3")
-
-    selected = {dispatcher._get_worker("batched-model")[1] for _ in range(10)}
-    assert len(selected) == 1
 
 
 def test_least_inflight_clearing_load_frees_worker():

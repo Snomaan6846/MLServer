@@ -161,7 +161,7 @@ class TestReleaseProcess:
             proc.join()
         time.sleep(0.3)
         leaked = _fd_count(os.getpid())
-        assert leaked - before >= 3, "expected the pre-fix leak to reproduce here"
+        assert leaked - before >= 3, "expected the fd leak to reproduce here"
 
         from mlserver.frontend import _release_frontend_process, _process_exited
 

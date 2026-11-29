@@ -133,9 +133,12 @@
     <rect x="355" y="295" width="135" height="50" rx="8" ry="8" fill="#4B9A1E" fill-opacity="0.12" stroke="#4B9A1E" stroke-width="1.8"/>
   <text x="422.5" y="324.0" fill="#4B9A1E" font-size="12" font-weight="600" text-anchor="middle">Middleware</text>
   <text x="422.5" y="337.0" fill="#777" font-size="9" text-anchor="middle">CloudEvents · Hooks</text>
+    <rect x="195" y="360" width="130" height="50" rx="8" ry="8" fill="#7D3C98" fill-opacity="0.12" stroke="#7D3C98" stroke-width="1.8"/>
+  <text x="260.0" y="389.0" fill="#7D3C98" font-size="12" font-weight="600" text-anchor="middle">Adaptive Batcher</text>
+  <text x="260.0" y="402.0" fill="#777" font-size="9" text-anchor="middle">merges · dispatches batches</text>
     <rect x="355" y="360" width="135" height="50" rx="8" ry="8" fill="#4B9A1E" fill-opacity="0.12" stroke="#4B9A1E" stroke-width="1.8"/>
   <text x="422.5" y="389.0" fill="#4B9A1E" font-size="12" font-weight="600" text-anchor="middle">Dispatcher</text>
-  <text x="422.5" y="402.0" fill="#777" font-size="9" text-anchor="middle">round-robin · model-affine</text>
+  <text x="422.5" y="402.0" fill="#777" font-size="9" text-anchor="middle">least-in-flight · per-pool</text>
 
   <!-- ═══════════════════════════════════════════════════════ -->
   <!--  SUPERVISOR PROCESS                                    -->
@@ -165,10 +168,10 @@
   <text x="690.0" y="207.0" fill="#777" font-size="9" text-anchor="middle">multiprocessing</text>
     <rect x="580" y="230" width="220" height="50" rx="8" ry="8" fill="#7D3C98" fill-opacity="0.12" stroke="#7D3C98" stroke-width="1.8"/>
   <text x="690.0" y="259.0" fill="#7D3C98" font-size="12" font-weight="600" text-anchor="middle">Worker Registry</text>
-  <text x="690.0" y="272.0" fill="#777" font-size="9" text-anchor="middle">batching hooks installed</text>
-    <rect x="580" y="295" width="220" height="50" rx="8" ry="8" fill="#7D3C98" fill-opacity="0.12" stroke="#7D3C98" stroke-width="1.8"/>
-  <text x="690.0" y="324.0" fill="#7D3C98" font-size="12" font-weight="600" text-anchor="middle">Adaptive Batcher</text>
-  <text x="690.0" y="337.0" fill="#777" font-size="9" text-anchor="middle">lives next to the model</text>
+  <text x="690.0" y="272.0" fill="#777" font-size="9" text-anchor="middle">per-version model state</text>
+    <rect x="580" y="295" width="220" height="50" rx="8" ry="8" fill="#C0392B" fill-opacity="0.12" stroke="#C0392B" stroke-width="1.8"/>
+  <text x="690.0" y="324.0" fill="#C0392B" font-size="12" font-weight="600" text-anchor="middle">Model Execution</text>
+  <text x="690.0" y="337.0" fill="#777" font-size="9" text-anchor="middle">MLModel copies · predict</text>
     <rect x="580" y="360" width="220" height="50" rx="8" ry="8" fill="#117A65" fill-opacity="0.12" stroke="#117A65" stroke-width="1.8"/>
   <text x="690.0" y="389.0" fill="#117A65" font-size="12" font-weight="600" text-anchor="middle">Codec Pipeline</text>
   <text x="690.0" y="402.0" fill="#777" font-size="9" text-anchor="middle">ndarray-native</text>

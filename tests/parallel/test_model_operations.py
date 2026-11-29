@@ -559,44 +559,6 @@ class TestModelConstructorFailure:
         assert secret in call_args.error
 
 
-class TestCancelRequestPipeRace:
-    """cancel_request goes through the send executor to avoid pipe races."""
-
-    def test_cancel_uses_send_executor(self):
-        """cancel_request submits to _send_executor, not direct send."""
-        from mlserver.parallel.shared import CancelRequest, SharedPoolRegistry
-
-        settings = Settings(
-            parallel_workers=1,
-            parallel_inference_transport="zmq",
-            model_operation_timeout=5,
-        )
-        parent, child = Pipe(duplex=True)
-        registry = SharedPoolRegistry(
-            settings, frontend_id=0, reply_endpoint="ipc:///tmp/test", control=child
-        )
-        # Spy on the connection: a regression that writes directly to
-        # the pipe (with or without the executor submit) must fail.
-        control = Mock()
-        registry._control = control
-        registry._send_executor = Mock()
-
-        registry.cancel_request("model", "req-1", 42)
-
-        # No inline write to the pipe.
-        control.send.assert_not_called()
-        # The executor received the send callable and the message.
-        registry._send_executor.submit.assert_called_once()
-        send_callable, message = registry._send_executor.submit.call_args[0]
-        assert send_callable is control.send
-        assert isinstance(message, CancelRequest)
-        assert message.model_name == "model"
-        assert message.request_id == "req-1"
-        assert message.worker_pid == 42
-        parent.close()
-        child.close()
-
-
 class TestNotFoundUnloadSingleBroadcast:
     """An unload for a key the pool does not hold broadcasts exactly one
     ApplyUnload resolving ok — the desired post-unload state. A second
@@ -1883,19 +1845,19 @@ class TestInProcessModelOptOutInSharedTopology:
         assert ("opted-out", "") not in supervisor._loaded_models
 
     async def test_opted_out_model_rejected_at_single_supervised_frontend(self):
-        """frontend_workers=1 is the supervised topology, so model-level
+        """frontend_workers=2 is the supervised topology, so model-level
         parallel_workers=0 is rejected there exactly as at any higher
         count — supervised frontends never host models in-process."""
         from mlserver.parallel.shared import ApplyLoad
 
-        supervisor = self._supervisor(frontend_workers=1)
+        supervisor = self._supervisor(frontend_workers=2)
         pool = self._pool_registry()
         pool.should_load_model.return_value = False
         supervisor._pool_registry = pool
         supervisor._broadcast = AsyncMock()
 
         model_settings = ModelSettings(
-            name="opted-out-fw1",
+            name="opted-out-fw2",
             implementation="tests.fixtures.SumModel",
             parallel_workers=0,
         )
@@ -1904,9 +1866,9 @@ class TestInProcessModelOptOutInSharedTopology:
         event = supervisor._broadcast.call_args[0][0]
         assert isinstance(event, ApplyLoad)
         assert not event.ok
-        assert "frontend_workers=1" in event.error
+        assert "frontend_workers=2" in event.error
         pool.load_model.assert_not_called()
-        assert ("opted-out-fw1", "") not in supervisor._loaded_models
+        assert ("opted-out-fw2", "") not in supervisor._loaded_models
 
     async def test_opted_out_model_loads_in_process_at_direct_server(self):
         """frontend_workers=0 keeps the in-process execution path: the
@@ -2069,7 +2031,6 @@ class TestGenerationAwareUnloadTracking:
         # Simulate: gen 2 was applied on this peer with routing tags.
         shared._key_generations[("m", "")] = 2
         shared._dispatcher.set_model_pool("m", "pool-b", None)
-        shared._dispatcher.set_model_batched("m", True, None)
 
         # A stale unload for gen 1 arrives.
         await handle_and_settle(
@@ -2084,7 +2045,6 @@ class TestGenerationAwareUnloadTracking:
         assert shared._key_generations[("m", "")] == 2
         # Routing tags survived: the model still routes to pool-b with
         # batch affinity (a stale unload must not clear them).
-        assert ("m", "") in shared._dispatcher._batched_models
         assert shared._dispatcher._model_pools.get(("m", "")) == "pool-b"
 
     async def test_same_generation_unload_skips_late_result(self, shared):

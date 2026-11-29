@@ -1,11 +1,9 @@
 import asyncio
 
-import time
-import zlib
 
 from typing import cast, TYPE_CHECKING
 from weakref import WeakKeyDictionary
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Iterator
 from itertools import cycle
 from multiprocessing import Queue
 from concurrent.futures import ThreadPoolExecutor
@@ -191,7 +189,6 @@ class Dispatcher:
         model_operation_timeout: float = DEFAULT_MODEL_OPERATION_TIMEOUT,
         worker_start_timeout: float = DEFAULT_WORKER_START_TIMEOUT,
         frontend_id: int = 0,
-        routing_rotation: float = 0.0,
         inference_timeout: float | None = None,
     ):
         self._responses = responses
@@ -208,11 +205,6 @@ class Dispatcher:
         self._model_operation_timeout = model_operation_timeout
         self._worker_start_timeout = worker_start_timeout
         self._frontend_id = frontend_id
-        self._routing_rotation = routing_rotation
-        # Model names whose adaptive batcher lives in the inference
-        # workers. They route model-affinely so one batcher sees the full
-        # traffic rate; everything else keeps round-robin execution spread.
-        self._batched_models: set[tuple[str, str]] = set()
         # Pool partitioning: every worker is tagged with the env hash of
         # the pool that owns it, and every model with the pool that
         # loaded it. Requests only route within the model's pool, so a
@@ -232,26 +224,6 @@ class Dispatcher:
         self._executor = ThreadPoolExecutor()
         self._async_responses = AsyncResponses()
         self._transport: ParentTransport | None = None
-        # Optional cancellation hook (model_name, request_id, worker_pid),
-        # set by topologies that can evict queued requests remotely.
-        self._cancel_handler: Callable[[str, str, int, "str | None"], None] | None = (
-            None
-        )
-
-    def set_cancel_handler(
-        self, handler: Callable[[str, str, int, "str | None"], None]
-    ) -> None:
-        self._cancel_handler = handler
-
-    def set_model_batched(
-        self, model_name: str, batched: bool, model_version: str | None = None
-    ) -> None:
-        """Track whether a model version's batcher runs in the workers."""
-        key = (model_name, model_version or "")
-        if batched:
-            self._batched_models.add(key)
-        else:
-            self._batched_models.discard(key)
 
     def set_model_pool(
         self,
@@ -296,47 +268,6 @@ class Dispatcher:
         if quarantined:
             self._reset_round_robin()
 
-    def _sticky_worker(
-        self, model_name: str, model_version: str | None = None
-    ) -> tuple[Worker, int] | None:
-        """Model-affine worker selection for batched models, or None.
-
-        The assignment is derived from a stable hash of the model name and
-        the wall clock, so every frontend (and the single-process server)
-        computes the same worker without coordination. The per-model
-        rotation period jitter prevents permanently colliding models at
-        small worker counts. Only workers of the model's own pool are
-        candidates: a batcher must not be split across pools.
-        """
-        pool = self._model_pools.get((model_name, model_version or ""))
-        pids = self._pool_pids.get(pool, [])
-        # A single worker is trivially sticky: parallel_routing_rotation
-        # has no effect until a second worker exists.
-        if len(pids) < 2 or (model_name, model_version or "") not in (
-            self._batched_models
-        ):
-            return None
-        rotation = self._routing_rotation
-        digest = zlib.crc32(model_name.encode())
-        if rotation > 0:
-            period = rotation * (1 + (digest >> 8) % 4)
-            quotient = time.time() / period
-            # A period so small that the quotient overflows the float
-            # range (e.g. rotation=1e-310) or exceeds 2**53 loses all
-            # integer precision: the assignment could not advance
-            # anyway, so degrade to static routing instead of raising
-            # OverflowError on every request.
-            generation = int(quotient) if quotient <= 2**53 else 0
-        else:
-            generation = 0
-        pid = pids[(digest + generation) % len(pids)]
-        worker = self._ready_workers.get(pid)
-        if worker is None:
-            # The snapshot went stale between rotation windows; fall
-            # through to round-robin rather than raising.
-            return None
-        return worker, pid
-
     def _least_inflight_pid(self, pool: str | None) -> int:
         """Least-in-flight worker selection (nginx least_conn semantics).
 
@@ -346,9 +277,8 @@ class Dispatcher:
         broken by advancing the pool's round-robin iterator, preserving
         load spread when workers are equally loaded.
 
-        Batched models never reach this method (the sticky path in
-        _get_worker returns first), so batcher traffic concentration is
-        preserved.
+        Pre-batched requests (frontend-assembled batches) select
+        through this same path: execution spreads across the pool.
         """
         pids = self._pool_pids.get(pool, [])
         if not pids:
@@ -527,7 +457,7 @@ class Dispatcher:
         # ModelRequestMessage ever becomes frozen, construct it with
         # the dispatcher's frontend_id instead.
         request_message.frontend_id = self._frontend_id
-        worker, wpid = self._get_worker(
+        worker, _ = self._get_worker(
             request_message.model_name, request_message.model_version
         )
         if self._transport is not None:
@@ -537,11 +467,8 @@ class Dispatcher:
             try:
                 await self._transport.send(worker, request_message)
             except asyncio.CancelledError:
-                # Caller cancellation racing send completion: the request
-                # may already be in the worker's batcher. Notify so the
-                # batcher evicts it instead of computing a discarded
-                # response. Clean up the waiter before re-raising.
-                self._notify_cancelled(request_message, wpid)
+                # Caller cancellation racing send completion: clean up
+                # the waiter before re-raising.
                 if not future.cancel():
                     if not future.cancelled():
                         future.exception()
@@ -556,15 +483,11 @@ class Dispatcher:
             try:
                 return await self._wait_request(request_message.id)
             except asyncio.CancelledError:
-                self._notify_cancelled(request_message, wpid)
                 raise
             except TimeoutError as err:
-                # Inference deadline expiry: evict the request from the
-                # worker-side batcher instead of computing a response
-                # nobody waits for, and surface the dedicated type so
-                # the error mapping can tell an inference deadline from
-                # any other timeout source.
-                self._notify_cancelled(request_message, wpid)
+                # Inference deadline expiry: surface the dedicated type
+                # so the error mapping can tell an inference deadline
+                # from any other timeout source.
                 raise InferenceTimeoutError() from err
         worker.send_request(request_message)
 
@@ -573,48 +496,22 @@ class Dispatcher:
                 request_message, worker, timeout=self._inference_timeout
             )
         except asyncio.CancelledError:
-            self._notify_cancelled(request_message, wpid)
             raise
         except TimeoutError as err:
-            # Inference deadline expiry: evict the request from the
-            # worker-side batcher instead of computing a response
-            # nobody waits for, and surface the dedicated type so
-            # the error mapping can tell an inference deadline from
-            # any other timeout source.
-            self._notify_cancelled(request_message, wpid)
+            # Inference deadline expiry: surface the dedicated type
+            # so the error mapping can tell an inference deadline
+            # from any other timeout source.
             raise InferenceTimeoutError() from err
-
-    def _notify_cancelled(
-        self, request_message: ModelRequestMessage, worker_pid: int
-    ) -> None:
-        # Fire-and-forget on caller cancellation (e.g. an HTTP client
-        # disconnect): lets the owning topology evict the queued request
-        # from its worker-side batcher instead of computing it anyway.
-        if self._cancel_handler is not None:
-            try:
-                self._cancel_handler(
-                    request_message.model_name,
-                    request_message.id,
-                    worker_pid,
-                    request_message.model_version,
-                )
-            except Exception:
-                logger.debug("Cancel notification failed", exc_info=True)
 
     def _get_worker(
         self, model_name: str | None = None, model_version: str | None = None
     ) -> tuple[Worker, int]:
         """
-        Get next available worker.
-        Batched models use model-affine routing so their worker-side
-        batcher sees the full traffic rate; everything else round-robins.
-        Selection is confined to the model version's pool partition, so
-        requests never cross into a pool that did not load the model.
+        Get next available worker. Every request — single or
+        pre-batched — selects the least-in-flight worker of the model
+        version's pool partition, so requests never cross into a pool
+        that did not load the model.
         """
-        if model_name is not None:
-            sticky = self._sticky_worker(model_name, model_version)
-            if sticky is not None:
-                return sticky
         # An untagged model routes to the default pool (None), matching
         # workers registered without a pool tag.
         pool = (

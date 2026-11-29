@@ -26,7 +26,7 @@ from ..context import model_context
 from ..types import InferenceRequest
 from ..env import Environment
 from ..errors import ModelNotFound
-from ..batching.adaptive import _AdaptiveBatcherStreamingTask, _CurrentDispatchId
+from ..batching.adaptive import _AdaptiveBatcherStreamingTask
 
 from .messages import (
     ModelRequestMessage,
@@ -194,26 +194,15 @@ class Worker(Process):
         Internal __init__ method that needs to run within the worker process.
         """
         # The adaptive batcher lives with the model at its point of
-        # execution. In the supervised topology (frontend_workers >= 1)
-        # the worker's registry installs the batching hooks so ONE
-        # batcher sees the model's full traffic rate regardless of the
-        # frontend count. At frontend_workers == 0 (the direct server)
-        # the batcher stays in the main process (the previous
-        # behaviour), so the worker must NOT install it — exactly one
-        # placement, selected by the topology.
-        from ..batching import load_batching, unload_batching
-
-        if self._settings.frontend_workers >= 1:
-            on_model_load = [*self._on_worker_load, load_batching]
-            on_model_unload = [unload_batching, *self._on_worker_unload]
-        else:
-            on_model_load = list(self._on_worker_load)
-            on_model_unload = list(self._on_worker_unload)
+        # execution, which is always the frontend process (the direct
+        # server at frontend_workers == 0 IS the frontend). The worker
+        # never installs batching hooks.
+        on_model_load = list(self._on_worker_load)
+        on_model_unload = list(self._on_worker_unload)
         self._model_registry = MultiModelRegistry(
-            # The load hooks may return a different model instance (e.g. a
-            # wrapper); batching must be installed on the model they return,
-            # so it runs last. Symmetrically, batching is torn down first,
-            # while the registered (batched) instance is still in hand.
+            # The load hooks may return a different model instance (e.g.
+            # a wrapper); downstream consumers rely on the instance the
+            # hooks return.
             on_model_load=on_model_load,
             on_model_unload=on_model_unload,
             model_operation_timeout=self._settings.model_operation_timeout,
@@ -301,15 +290,7 @@ class Worker(Process):
             from ..rest.worker import RAW_INFER_METHOD, process_raw_request
 
             if request.method_name == RAW_INFER_METHOD:
-                # Expose the dispatch id to worker-side batchers so a
-                # remote cancellation can evict this request while
-                # queued — the raw REST path goes through the DataPlane
-                # and its batcher, which needs the same context.
-                _CurrentDispatchId.set(request.id)
-                try:
-                    return await process_raw_request(self, request)
-                finally:
-                    _CurrentDispatchId.set(None)
+                return await process_raw_request(self, request)
         try:
             model = await self._model_registry.get_model(
                 request.model_name, request.model_version
@@ -317,13 +298,10 @@ class Worker(Process):
 
             method = getattr(model, request.method_name)
             with model_context(model.settings):
-                # Expose the dispatch id to worker-side batchers so a
-                # remote cancellation can evict this request while queued.
-                _CurrentDispatchId.set(request.id)
                 # A single-shot stream fallback: the frontend's
                 # task-local bypass mark cannot cross IPC, so the
                 # request carries its meaning; hold the mark here so
-                # the batcher-wrapped method runs the model directly.
+                # a batcher-wrapped method runs the model directly.
                 bypass_token = None
                 if request.skip_batching:
                     bypass_token = _AdaptiveBatcherStreamingTask.set(
@@ -366,9 +344,6 @@ class Worker(Process):
                             *request.method_args, **request.method_kwargs
                         )
                 finally:
-                    # Mirror the raw path: reset the task-local id so a
-                    # reused task never observes a stale dispatch id.
-                    _CurrentDispatchId.set(None)
                     if bypass_token is not None:
                         _AdaptiveBatcherStreamingTask.reset(bypass_token)
             return ModelResponseMessage(id=request.id, return_value=return_value)
@@ -383,24 +358,6 @@ class Worker(Process):
     def _handle_response(self, process_task: Task):
         response_message = process_task.result()
         self._responses.put(response_message)
-
-    async def _cancel_queued_request(
-        self, model_name: str, model_version: str | None, request_id: str
-    ) -> None:
-        """Evict a still-queued request from the model version's batcher."""
-        from ..batching.adaptive import AdaptiveBatcher
-        from ..errors import ModelNotFound
-
-        try:
-            # The exact version's batcher: a versionless lookup would
-            # evict against the default version and leave the queued
-            # request computing anyway.
-            model = await self._model_registry.get_model(model_name, model_version)
-        except ModelNotFound:
-            return
-        batcher = AdaptiveBatcher.get_batcher(model)
-        if batcher is not None:
-            batcher.evict(request_id)
 
     async def _process_model_update(
         self, update: ModelUpdateMessage
@@ -417,13 +374,6 @@ class Worker(Process):
                 except ModelNotFound:
                     # Model not present on worker - idempotent operation
                     pass
-            elif update.update_type == ModelUpdateType.Cancel:
-                if update.request_id:
-                    await self._cancel_queued_request(
-                        model_settings.name,
-                        model_settings.version,
-                        update.request_id,
-                    )
             else:
                 logger.warning(
                     "Unknown model update message with type %s", update.update_type

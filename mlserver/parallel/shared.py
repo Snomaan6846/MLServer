@@ -21,7 +21,7 @@ from ..registry import PUBLICATION_GUARD_ATTR
 from ..registry import StalePublication
 from ..registry import model_initialiser as _default_model_initialiser
 from ..settings import Settings, ModelSettings
-from ..utils import generate_uuid, logger, consume_send_failure
+from ..utils import generate_uuid, logger
 
 from .dispatcher import Dispatcher
 from .worker import Worker
@@ -59,18 +59,6 @@ class ApplyAck:
 
     op_id: str
     ok: bool = True
-
-
-@dataclass
-class CancelRequest:
-    """Frontend → supervisor: a dispatched request was cancelled upstream."""
-
-    model_name: str
-    request_id: str
-    worker_pid: int
-    # Version of the cancelled request's model: the eviction targets
-    # that version's batcher, not the name's default version.
-    model_version: str | None = None
 
 
 @dataclass
@@ -335,12 +323,8 @@ class SharedPoolRegistry:
             model_operation_timeout=self._settings.model_operation_timeout,
             worker_start_timeout=self._settings.worker_start_timeout,
             frontend_id=frontend_id,
-            routing_rotation=self._settings.parallel_routing_rotation,
             inference_timeout=self._settings.inference_timeout,
         )
-        # Remote cancellation: caller disconnects evict the queued request
-        # from its worker-side batcher instead of computing it anyway.
-        self._dispatcher.set_cancel_handler(self.cancel_request)
         self._listener_task: asyncio.Task | None = None
         # The recv executor blocks on the pipe; sends must never queue
         # behind it or they would deadlock against the listener.
@@ -1091,7 +1075,6 @@ class SharedPoolRegistry:
             )
             await self._send(ApplyAck(op_id=message.op_id))
             return
-        self._track_batched(settings, settings.version)
         # Route the model version to the pool that committed the load
         # (runs on the origin too, before its early return below).
         self._dispatcher.set_model_pool(
@@ -1233,7 +1216,6 @@ class SharedPoolRegistry:
         # m/v1 must leave m/v2's affinity intact, and a plain version
         # must not inherit a batched sibling's sticky routing. Only a
         # current (non-stale) unload reaches here.
-        self._dispatcher.set_model_batched(message.name, False, message.version)
         self._dispatcher.set_model_pool(message.name, None, message.version)
         if message.op_id in self._op_waiters:
             # Origin frontend: our own suspended unload call removes the
@@ -1290,48 +1272,3 @@ class SharedPoolRegistry:
     def startup_models_pending(self) -> bool:
         """True while startup models are still being broadcast."""
         return not self._startup_done
-
-    def _track_batched(
-        self, settings: ModelSettings, version: str | None = None
-    ) -> None:
-        batched = settings.max_batch_size > 1 and settings.max_batch_time > 0
-        # Set the flag explicitly on every load, including False: a
-        # reload that disables batching must clear the sticky flag the
-        # previous generation set, or the model keeps routing to one
-        # worker after the batcher is gone.
-        self._dispatcher.set_model_batched(
-            settings.name, batched, version or settings.version
-        )
-
-    # ------------------------------------------------------------------
-    # Request cancellation (fire-and-forget)
-    # ------------------------------------------------------------------
-
-    def cancel_request(
-        self,
-        model_name: str,
-        request_id: str,
-        worker_pid: int,
-        model_version: str | None = None,
-    ) -> None:
-        """Best-effort eviction of a queued request from a worker batcher."""
-        try:
-            # Route through the send executor to avoid interleaving with
-            # a concurrent OpRequest write on the same pipe.
-            future = self._send_executor.submit(
-                self._control.send,
-                CancelRequest(
-                    model_name=model_name,
-                    request_id=request_id,
-                    worker_pid=worker_pid,
-                    model_version=model_version,
-                ),
-            )
-            # Retrieve a late failure (a broken pipe after supervisor
-            # death): an unretrieved exception would flood the log with
-            # 'exception was never retrieved' during high-traffic
-            # restarts.
-            future.add_done_callback(consume_send_failure)
-        except Exception:
-            # Accept-and-discard remains correct if the cancel is lost.
-            logger.debug("Failed forwarding cancel for request %s", request_id)

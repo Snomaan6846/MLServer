@@ -16,7 +16,6 @@ from mlserver.parallel.shared import (
     ApplyAck,
     ApplyLoad,
     ApplyUnload,
-    CancelRequest,
     OpRequest,
     OpResult,
     SharedPoolRegistry,
@@ -346,22 +345,6 @@ async def test_worker_reincarnation_replaces_proxy(shared: SharedPoolRegistry):
     second = shared._dispatcher._ready_workers[202]
     assert second is not first
     assert second._zmq_request_endpoint == "ipc:///new"
-
-
-async def test_cancel_request_reaches_control_pipe(shared: SharedPoolRegistry, pipes):
-    parent, _child = pipes
-    shared.cancel_request("sum-model", "req-42", worker_pid=101, model_version="v2")
-    message = await _recv(parent)
-    assert isinstance(message, CancelRequest)
-    assert message.model_name == "sum-model"
-    assert message.request_id == "req-42"
-    assert message.worker_pid == 101
-    assert message.model_version == "v2"
-    # A cancel without a version (the legacy shape) still works.
-    shared.cancel_request("sum-model", "req-43", worker_pid=101)
-    legacy = await _recv(parent)
-    assert isinstance(legacy, CancelRequest)
-    assert legacy.model_version is None
 
 
 async def test_close_cancels_waiters(shared: SharedPoolRegistry, pipes):
@@ -1603,10 +1586,9 @@ class TestObsoleteApplyReject:
             assert task is not None
             await asyncio.wait_for(task, timeout=5)
             assert shared._dispatcher._model_pools[key] == "env-2"
-            assert key in shared._dispatcher._batched_models
 
             # The stale generation-1 replay (older generation, old
-            # pool, old batching): rejected before any side effect.
+            # pool): rejected before any side effect.
             task = await shared._handle(
                 ApplyLoad(
                     op_id="op-replay-stale",
@@ -1620,7 +1602,6 @@ class TestObsoleteApplyReject:
             await asyncio.wait_for(task, timeout=5)
 
             assert shared._dispatcher._model_pools[key] == "env-2"
-            assert key in shared._dispatcher._batched_models
             wrapper = await model_registry.get_model("m")
             assert getattr(wrapper, "__pool_generation__", None) == 2
         finally:
