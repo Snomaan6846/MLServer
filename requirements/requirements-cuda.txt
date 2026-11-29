@@ -42,8 +42,8 @@ brotli==1.2.1 \
     --hash=sha256:0d02e5260e0954715707f74115dc82798daa6af382466c497a0e1fc7b8ec6f5d \
     --hash=sha256:2cb110a597b366e7a569a06ef0c4e1901cc939c646ad8d739d0247f02cbb3995
 
-certifi==2026.10.23 \
-    --hash=sha256:ad8182e9e73d6d0adaebb791600f2da79daf1af8609933f4b6f147fe7d461e36
+certifi==2026.11.20 \
+    --hash=sha256:649b0f4f46259fbe955f3efc41822271c568c5de5cd1cfeba6be7a71265f4f1a
 
 click==8.5.1 \
     --hash=sha256:cddce66fd1f90b9341da8a4325cb22e3f0bd45518b281942deec99d133af0efb
@@ -73,9 +73,9 @@ greenlet==3.3.2 \
     --hash=sha256:647b9c092e47639913ccd993db5a2e455f90ed818f7373771bcb5dc0db2f9dfe \
     --hash=sha256:853ba60941d7f7a50f45d5fda19fe0daefea83e3f302e78df114304bb1acc003
 
-grpcio==1.85.3 \
-    --hash=sha256:040bf1a664d94d6369248dd7d07a46f5d22b42b1d971e4c7fc356f68fa8505b4 \
-    --hash=sha256:2a2343abb43beda7abec59f56ffe8daa7ce6201d77773d0a58bfec7a476bcb3f
+grpcio==1.85.4 \
+    --hash=sha256:477cf3e494b8e4c00955de43beebf0bd61af51cfb6d64cbdff489ca95d146085 \
+    --hash=sha256:badbc29518020e4a2802687278a46f26fc6ada10914fe72b6f3e742860af50df
 
 h11==0.16.0 \
     --hash=sha256:3068f69407cacbe356d1e7a4e0f1a22811a65b83979074de68a76b9d8b9b0ecd
@@ -143,8 +143,8 @@ orjson==3.13.0 \
     --hash=sha256:1320890ead814576dcf1de52f8ff6bf075b0153905416757ec1e534c568a627e \
     --hash=sha256:fea33876729bae6d24f8c5ec9bf0f3c1daf01b6b45cb4abd5cce385a205b0979
 
-packaging==26.3 \
-    --hash=sha256:8d79dff411cc4edfe2726e5094d217e07bd88523ccc2a9956cb619bad102fbc7
+packaging==26.4 \
+    --hash=sha256:95e59d2279a119c79b1be382ff5f8100907e79ba83a235e1ba715fc8e8995890
 
 pandas==3.1.1 \
     --hash=sha256:43fc5c6ff6cfedfb150dc5185b7dd5eca630b5227d3328d39bd156168a85253e \
@@ -197,7 +197,7 @@ starlette-exporter==0.24.0 \
     --hash=sha256:777e518ea01ab4cf3203e2b3617aac7812a7e630d4be44ebc249dcd5d926cfb0
 
 tritonclient==2.73.0+rhaiv.1 \
-    --hash=sha256:11c447b567b9bd1c7ecd5e0b199c1c665095d247b968e2092e71bd32551b1e0e
+    --hash=sha256:de6911756c58ab3f09789731fcdbf9d7d1900a46f94d528b9e6e2d662ab0df5d
 
 typing-extensions==4.16.0 \
     --hash=sha256:97ad7ffcb16360509723f842d72d90fa93428d05caa6899f64cca34277fbedd1
