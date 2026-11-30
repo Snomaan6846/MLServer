@@ -28,7 +28,30 @@ The stub method for streaming to be used by the client is `ModelStreamInfer`.
 
 ## Limitation
 
-There are three main limitations of the streaming support in MLServer:
+Current limitations of the streaming support in MLServer:
 
-- the `parallel_workers` setting should be set to `0` to disable distributed workers (to be addressed in future releases)
 - for REST, the `gzip_enabled` setting should be set to `false` to disable GZIP compression, as streaming is not compatible with GZIP compression (see issue [here]( https://github.com/encode/starlette/issues/20#issuecomment-704106436))
+
+## Streaming and the parallel inference pool
+
+How streaming behaves with `parallel_workers >= 1` depends on how the model
+implements it:
+
+- **Single-shot streams** (a model whose `predict_stream` is the base-class
+  fallback, producing exactly one response per request) work through the pool
+  at any worker or frontend count. The server treats them as a plain
+  inference — they never wait in an adaptive-batching window, and errors
+  surface as clean HTTP errors before any streaming headers are sent.
+- **Multi-shot streams** (a runtime that overrides `predict_stream` to yield
+  multiple responses, e.g. token-by-token generation) run fully in-process.
+  Through the pool they fall back to single-shot: a model implementing
+  *only* `predict_stream` is rejected up front with an actionable `400`
+  (the pool's request/response dispatch cannot carry a response stream back
+  from a worker), while a model that also implements `predict` serves one
+  response per stream through the pool. Serve such models in-process
+  (model-level `parallel_workers = 0` on the direct server) or in a separate
+  instance for full multi-shot behaviour.
+
+Mid-stream errors are never silently truncated: an error after the first
+event propagates to the client as an abnormal response end, and an error
+before the first event surfaces as a clean HTTP error.

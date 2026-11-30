@@ -296,6 +296,54 @@ async def test_pool_load_batched_wrapper_placement(
     assert AdaptiveBatcher.get_batcher(wrapper) is not None
 
 
+@pytest.mark.parametrize("frontend_workers", [2], ids=["multiple"])
+async def test_pool_load_batched_model_logs_per_frontend_split_advisory(
+    prometheus_registry, frontend_workers, caplog
+):
+    """A batched model in the supervised topology splits its traffic
+    across per-frontend batchers: the load logs an advisory that batches form
+    best when concurrency per frontend stays at or above
+    max_batch_size (small per-frontend traffic forms small batches)."""
+    import logging
+
+    server, pool = _placement_server(frontend_workers=frontend_workers)
+    settings = _batched_settings()
+    wrapper = _parallel_stub(settings)
+    pool.load_model.return_value = wrapper
+
+    with caplog.at_level(logging.INFO, logger="mlserver"):
+        await server._model_registry._on_model_load[0](
+            type("M", (), {"settings": settings})()
+        )
+
+    assert any(
+        "batches form best when concurrency per frontend" in message
+        for message in caplog.messages
+    ), "batched model + supervised topology must log the batch-split advisory"
+
+
+async def test_pool_load_batched_model_direct_server_no_split_warning(
+    prometheus_registry, caplog
+):
+    """The direct server (frontend_workers=0) batches in one process —
+    no per-frontend split warning."""
+    import logging
+
+    server, pool = _placement_server(frontend_workers=0)
+    settings = _batched_settings()
+    wrapper = _parallel_stub(settings)
+    pool.load_model.return_value = wrapper
+
+    with caplog.at_level(logging.INFO, logger="mlserver"):
+        await server._model_registry._on_model_load[0](
+            type("M", (), {"settings": settings})()
+        )
+
+    assert not any(
+        "concurrency per frontend" in message for message in caplog.messages
+    ), "direct server must not log the batch-split advisory"
+
+
 @pytest.mark.parametrize("frontend_workers", [0, 2], ids=["direct", "multiple"])
 async def test_pool_load_never_wraps_unbatched_model(
     prometheus_registry, frontend_workers

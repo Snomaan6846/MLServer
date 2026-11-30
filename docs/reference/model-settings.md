@@ -14,10 +14,9 @@ that needs its own `predict_stream()` implementation. This lets that model
 stream in the server process while other models use the worker pool.
 
 Note that the in-process opt-out (model-level `parallel_workers: 0`) is rejected
-when [`frontend_workers` is at least one](../user-guide/parallel-inference):
-frontend processes dispatch every request through the shared inference pool, so
-a model cannot opt out of it. To migrate, set the worker count in the server
-settings instead.
+when [`frontend_workers` is `2` or more](../user-guide/parallel-inference)
+(`1` is rejected: a single frontend would run the supervisor with zero frontend
+parallelism). To migrate, set the worker count in the server settings instead.
 
 This configuration will usually be provided through a `model-settings.json`
 file which **sits next to the model artifacts**.

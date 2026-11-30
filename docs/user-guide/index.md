@@ -10,6 +10,7 @@ how to use them.
 ./openapi
 ./parallel-inference
 ./performance
+./binary-tensors
 ./adaptive-batching
 ./custom
 ./metrics

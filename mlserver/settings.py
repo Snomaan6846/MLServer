@@ -740,6 +740,18 @@ class Settings(BaseSettings):
                 "runs the supervisor and control plane without any "
                 "frontend parallelism."
             )
+        # more frontends than workers: the extras add serving CPU
+        # without execution capacity, and each frontend's adaptive
+        # batcher sees a thinner slice of traffic (smaller batches)
+        if self.frontend_workers > self.parallel_workers:
+            logger.warning(
+                "frontend_workers=%d exceeds parallel_workers=%d: the "
+                "extra frontends add serving CPU without execution "
+                "capacity, and split adaptive-batching traffic into "
+                "smaller batches.",
+                self.frontend_workers,
+                self.parallel_workers,
+            )
         return self
 
     @model_validator(mode="after")
@@ -1143,8 +1155,9 @@ class ModelSettings(BaseSettings):
             "field to 0 or less to opt this model out of parallel inference and run "
             "it in the main server process. Positive values and omission use the "
             "server-level `parallel_workers` setting. The opt-out is rejected when "
-            "`frontend_workers` is at least one: frontend processes dispatch every "
-            "request through the shared inference pool."
+            "`frontend_workers` is 2 or more (1 is rejected: a single frontend "
+            "would run the supervisor with zero frontend parallelism): frontend "
+            "processes dispatch every request through the shared inference pool."
         ),
     )
 

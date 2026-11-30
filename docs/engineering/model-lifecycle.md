@@ -529,10 +529,10 @@ descriptor close can release the GIL between checking and clearing the handle;
 concurrent close calls could otherwise close the same descriptor twice. The lock
 is installed before the feeder starts and adds no work to prediction dispatch.
 
-## Multi-frontend coordination (frontend_workers >= 1)
+## Multi-frontend coordination (frontend_workers >= 2)
 
 The ownership contracts above describe one MLServer process. At
-`frontend_workers = N >= 1`, a supervisor process owns the inference
+`frontend_workers = N >= 2`, a supervisor process owns the inference
 pool and coordinates the same lifecycle across processes:
 
 | Concern | Owner | Contract |

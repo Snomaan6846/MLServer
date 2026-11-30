@@ -70,8 +70,8 @@ is server-wide, check compatibility across all models served by the instance.
 
 All inputs must have complete, correctly sized raw FP32 contents to use this
 path. Other representations and streaming use standard conversion. Models
-with batching settings recover list-based inputs before the batcher
-merges them (in the workers when parallel inference is enabled).
+with batching settings recover list-based inputs before the batcher merges
+them (in the frontend process, where the batcher runs).
 
 ### REST JSON in Workers
 
@@ -101,6 +101,37 @@ and decompression also remain outside this metric.
 Success means inference completed, rather than HTTP response delivery succeeded.
 An error formatting that completed prediction retains the inference success,
 as on the standard path.
+
+### REST Binary Tensor Data
+
+`rest_binary_tensor=true` enables the KServe v2 Binary Tensor Data
+extension for REST inference: numeric tensors travel as raw bytes framed
+with a compact JSON header instead of JSON element lists, in both request
+and response directions. See the
+[Binary Tensor Data](./binary-tensors.md) page for the wire format,
+response negotiation, and examples.
+
+`rest_worker_binary=true` (requires `rest_binary_tensor`) additionally
+forwards the raw binary frame to the model's worker unparsed and encodes
+the negotiated response there — the frontend neither parses the request
+frame nor serializes the response. As with worker JSON processing, this
+applies to unary `/infer` routes on non-batched models using parallel
+inference; batch formation needs the parsed request where the batcher
+runs (in the frontend process).
+
+### Compact FP32 JSON Responses
+
+`rest_json_compact_floats=true` renders FP32 tensor data on REST JSON
+responses with the shortest float32 round-trip text instead of the
+default widened float64 form — roughly 40–45% smaller response text on
+representative FP32 tensors, and slightly faster to serialize.
+
+This is a **wire-visible change**: the JSON text differs from the default
+rendering, while the parsed float32 values are identical. Enable it only
+when consumers compare parsed values rather than raw response text. The
+setting applies to both the frontend and the worker serializer paths;
+JSON-mode parameter dumps (datetimes, decimals, durations) are unaffected.
+
 
 ## ONNX CUDA Settings
 

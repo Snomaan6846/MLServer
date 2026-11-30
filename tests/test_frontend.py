@@ -153,3 +153,37 @@ def test_frontend_workers_one_rejected():
             parallel_workers=1,
             parallel_inference_transport="zmq",
         )
+
+
+def test_frontend_workers_above_parallel_workers_warns(caplog):
+    """More frontends than workers is a valid but wasteful topology:
+    the extras add serving CPU without execution capacity and split
+    adaptive-batching traffic into smaller batches. A startup warning
+    makes the cost visible instead of silent."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="mlserver.settings"):
+        Settings(
+            frontend_workers=4,
+            parallel_workers=1,
+            parallel_inference_transport="zmq",
+        )
+    assert any(
+        "exceeds parallel_workers" in message for message in caplog.messages
+    ), "fw > pw must warn"
+
+
+def test_frontend_workers_within_parallel_workers_no_warning(caplog):
+    """Frontends at or below the worker count is the intended
+    supervised shape — no warning."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="mlserver.settings"):
+        Settings(
+            frontend_workers=2,
+            parallel_workers=4,
+            parallel_inference_transport="zmq",
+        )
+    assert not any(
+        "exceeds parallel_workers" in message for message in caplog.messages
+    ), "fw <= pw must not warn"

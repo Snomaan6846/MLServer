@@ -56,7 +56,7 @@ The system boundary of MLServer and its external interactions.
 ![Software Architecture](../diagrams/architecture_animated.gif)
 
 This is the logical container view. In the supervised topology
-(`frontend_workers >= 1`) the
+(`frontend_workers >= 2`) the
 MLServer boundary is spread over a supervisor process and N frontend
 processes sharing one inference pool — the animated diagram above and
 [Parallel Inference](#parallel-inference) show that process topology.
@@ -306,7 +306,7 @@ sequenceDiagram
 
 This is the logical in-process view. When parallel inference is enabled,
 `predict` crosses the Dispatcher into a worker process (see
-[Parallel Inference](#parallel-inference)); at `frontend_workers >= 1` the
+[Parallel Inference](#parallel-inference)); at `frontend_workers >= 2` the
 REST/gRPC parsing steps run in one of N frontend processes.
 
 ---
@@ -437,7 +437,7 @@ flowchart TB
     class W1,W1_REG,W1_MODEL,W1_SEL,WN,WN_REG,WN_MODEL,WN_SEL workerProc
 ```
 
-At `frontend_workers = N >= 1` a supervisor process owns the shared
+At `frontend_workers = N >= 2` a supervisor process owns the shared
 inference pool and spawns `N` frontend processes, each running the
 dispatch half of the diagram above. REST is served through a single
 listening socket the supervisor binds and shares with every frontend
@@ -466,7 +466,7 @@ Each `Worker` is a `multiprocessing.Process` that:
 ### Dispatcher
 
 The `Dispatcher` runs in the main process (or in each frontend process at
-`frontend_workers >= 1`) and:
+`frontend_workers >= 2`) and:
 
 - Routes `ModelRequestMessage` to workers by least-in-flight selection
   (every request — single or a frontend-assembled batch — picks the
@@ -478,9 +478,6 @@ The `Dispatcher` runs in the main process (or in each frontend process at
 - Resolves the corresponding `asyncio.Future` to return the result to the
   caller.
 - Handles `ModelUpdateMessage` (load/unload) by broadcasting to all workers.
-- Notifies the owning topology when the caller cancels a pending
-  dispatch, so the queued request can be evicted from its worker-side
-  batcher.
 
 ### Environment Isolation
 
@@ -563,11 +560,13 @@ flowchart TB
 
 Batching is enabled per-model via `ModelSettings.max_batch_size` (> 0) and
 `ModelSettings.max_batch_time` (> 0.0). The `load_batching` hook decorates
-the model at load time: in the **inference workers** when parallel
-inference is enabled (the batcher runs next to the model it wraps, so
-batch formation sees the model's full traffic rate regardless of the
-frontend count), or in the main process when `parallel_workers = 0`.
-Requests cancelled while still queued are evicted and never execute.
+the model at load time in the **frontend process** — the process that
+terminates the REST/gRPC surface (each frontend in the supervised topology,
+or the main process at `frontend_workers = 0`). Each frontend's batcher
+assembles batches from the traffic that frontend accepts and dispatches the
+formed batch to the pool's least-in-flight worker, so batching composes with
+every worker count. Requests cancelled while still queued are dropped
+locally at batch formation and never execute.
 
 ---
 
@@ -793,7 +792,7 @@ flowchart LR
     end
 ```
 
-At `frontend_workers >= 1` the `MLServer.__init__()` and `MLServer.start()`
+At `frontend_workers >= 2` the `MLServer.__init__()` and `MLServer.start()`
 flows run inside every frontend process; the `InferencePoolRegistry` in a
 frontend attaches to the supervisor's shared pool instead of spawning its
 own workers, and initial models are loaded by the supervisor into the pool
@@ -819,7 +818,7 @@ single-process path unchanged.
 3. Stop `RESTServer`.
 4. Stop `MetricsServer`.
 
-At `frontend_workers >= 1` the supervisor drives shutdown in the opposite
+At `frontend_workers >= 2` the supervisor drives shutdown in the opposite
 order: the frontend processes are terminated first (converting SIGTERM into
 graceful stops that drain in-flight requests), and only once every frontend
 has exited does the supervisor drain the shared pool and stop the worker

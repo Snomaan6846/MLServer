@@ -148,6 +148,20 @@ class MLServer:
             # would not wrap; its misconfiguration warning must still
             # fire, or pooled deployments lose the diagnosis.
             warn_batching_misconfigured(model)
+            if batched and self._settings.frontend_workers >= 2:
+                # In the supervised topology each frontend process
+                # runs its own batcher over the traffic that frontend
+                # accepts: low concurrency per frontend forms smaller
+                # batches than a single-process deployment would.
+                logger.info(
+                    "model '%s' uses adaptive batching with "
+                    "frontend_workers=%d: each frontend batches its "
+                    "own share of traffic, so batches form best when "
+                    "concurrency per frontend stays at or above "
+                    "max_batch_size.",
+                    model.settings.name,
+                    self._settings.frontend_workers,
+                )
             if loaded is model:
                 # Pool returned the model unchanged (no parallel inference
                 # for this model); apply batching in-process.
