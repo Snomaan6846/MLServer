@@ -36,7 +36,7 @@ Options considered:
 
 ## Decision
 
-1. Add a `frontend_workers` setting (default `0`). At `N >= 1` a
+1. Add a `frontend_workers` setting (default `0`). At `N >= 2` a
    `FrontendSupervisor` process spawns `N` frontend processes serving
    gRPC on the shared port via `SO_REUSEPORT` and REST through a
    single listening socket the supervisor binds once and shares by
@@ -48,7 +48,7 @@ Options considered:
    every frontend serves the model; the origin's call returns only
    after every live frontend has acknowledged.
 2. Require `parallel_inference_transport = "zmq"` and
-   `parallel_workers >= 1` at `N >= 1` (startup validation): the queue
+   `parallel_workers >= 1` at `N >= 2` (startup validation): the queue
    transport is parent-child, and without a pool each frontend would
    load its own model copies.
 3. Run the adaptive batcher in the **frontend processes** (the main

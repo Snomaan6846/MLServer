@@ -749,7 +749,7 @@ flowchart LR
     subgraph "mlserver start (CLI)"
         direction TB
         CLI["mlserver start"]
-        FW_CHECK{"frontend_workers<br/>>= 1?"}
+        FW_CHECK{"frontend_workers<br/>>= 2?"}
         CLI --> FW_CHECK
         FW_CHECK -->|"Yes"| SUP["FrontendSupervisor<br/>(owns the shared inference pool)"]
         FW_CHECK -->|"No (default)"| SINGLE["Single-process MLServer"]
@@ -845,7 +845,7 @@ variables, `.env` files, and JSON configuration files.
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `parallel_workers` | 1 | Number of multiprocessing workers (1 = disabled) |
-| `frontend_workers` | 0 | Number of frontend processes serving REST and gRPC (0 = single direct process; any value >= 1 requires the zmq transport and the shared pool) |
+| `frontend_workers` | 0 | Number of frontend processes serving REST and gRPC (0 = single direct process; 1 is rejected at startup; values >= 2 require the zmq transport and the shared pool) |
 | `max_batch_size` | 0 | Adaptive batching batch size (0 = disabled) |
 | `max_batch_time` | 0.0 | Adaptive batching time window in seconds |
 | `strict_readiness` | true | If true, all models in the registry must be ready. If false, model readiness is ignored after startup; an empty registry follows `empty_registry_readiness` |
