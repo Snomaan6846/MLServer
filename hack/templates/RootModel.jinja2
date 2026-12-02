@@ -69,6 +69,7 @@ class {{ class_name }}({{ base_class }}{%- if fields -%}[{{get_type_hint(fields)
     def __len__(self):
         return len(self.root)
 
+{%- if "Any" in get_type_hint(fields) %}
     def __eq__(self, other: object) -> bool:
         # RootModel values must compare against bare lists and other
         # RootModel roots the way downstream assertions expect. An
@@ -195,4 +196,5 @@ class {{ class_name }}({{ base_class }}{%- if fields -%}[{{get_type_hint(fields)
             return handler(type(self)(root=as_list))
 
         return handler(self)
+{%- endif %}
 {%- endif %}

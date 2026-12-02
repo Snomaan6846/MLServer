@@ -195,20 +195,70 @@ def test_tensor_data_equality_with_ndarray_roots():
     assert not (TensorData(root=[1, 2]) == TensorData(root=[1, 3]))
 
 
-def test_root_model_equality_shared_with_repository_types():
-    """The generated RootModel equality is shared: repository index
-    responses (list roots) keep comparing by their root values."""
-    from mlserver.types import RepositoryIndexResponse, RepositoryIndexResponseItem
+def test_repository_index_rejects_ndarray_root():
+    """An ndarray root must be rejected: RepositoryIndexResponse's
+    declared type is a list of validated RepositoryIndexResponseItem
+    records, not a raw array. The ndarray shortcut belongs to
+    TensorData (whose union type legitimately accepts arrays), not
+    here."""
+    import numpy as np
+    import pytest
+    from pydantic import ValidationError
 
-    item = RepositoryIndexResponseItem(name="m", version="v", state="READY", reason="")
-    response = RepositoryIndexResponse(root=[item])
-    assert response == [item]
-    assert response == RepositoryIndexResponse(root=[item])
-    assert not (
-        response
-        == [
-            RepositoryIndexResponseItem(
-                name="other", version="v", state="READY", reason=""
-            )
-        ]
+    from mlserver.types import RepositoryIndexResponse
+
+    with pytest.raises(ValidationError):
+        RepositoryIndexResponse(root=np.array([1]))
+
+
+def test_repository_index_validates_dict_items_in_arrays():
+    """An object-dtype ndarray of valid dicts must not bypass item
+    validation: callers receive RepositoryIndexResponseItem objects,
+    not the raw dictionaries."""
+    import numpy as np
+    from mlserver.types import (
+        RepositoryIndexResponse,
+        RepositoryIndexResponseItem,
     )
+
+    dicts = [
+        {"name": "model-a", "state": "READY", "reason": ""},
+        {"name": "model-b", "state": "LOADING", "reason": "loading"},
+    ]
+    arr = np.array(dicts, dtype=object)
+    response = RepositoryIndexResponse(root=arr)
+    item_types = [type(item).__name__ for item in response]
+    assert all(isinstance(item, RepositoryIndexResponseItem) for item in response), (
+        f"items are {item_types} — "
+        "raw dicts retained, RepositoryIndexResponseItem validation bypassed"
+    )
+
+
+def test_repository_index_rejects_invalid_items_in_arrays():
+    """An ndarray of INVALID dicts must raise ValidationError: the
+    normal handler validates each item's fields, not just the root
+    type. A dict missing required fields (name, state) fails."""
+    import numpy as np
+    import pytest
+    from pydantic import ValidationError
+
+    from mlserver.types import RepositoryIndexResponse
+
+    invalid = [{"invalid_field": "not a valid RepositoryIndexResponseItem"}]
+    arr = np.array(invalid, dtype=object)
+    with pytest.raises(ValidationError):
+        RepositoryIndexResponse(root=arr)
+
+
+def test_tensor_data_still_accepts_ndarray_root():
+    """Control: TensorData (whose root type includes Any) still
+    accepts and preserves ndarray roots — the template fix only
+    removed the shortcut from strictly-typed RootModels."""
+    import numpy as np
+
+    from mlserver.types import TensorData
+
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    td = TensorData(root=arr)
+    assert isinstance(td.root, np.ndarray)
+    assert td.root is arr or np.array_equal(td.root, arr)
