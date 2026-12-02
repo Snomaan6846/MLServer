@@ -7,6 +7,7 @@ import pytest
 from mlserver.errors import ModelLoadError, ModelNotFound
 from mlserver.registry import MultiModelRegistry
 from tests.fixtures import SumModel
+from tests.utils import wait_for_event_or_task
 
 
 @pytest.mark.parametrize("replacement", [False, True])
@@ -24,7 +25,7 @@ async def test_abandoned_load_never_publishes(
     release = asyncio.Event()
     cleaned = asyncio.Event()
     models = []
-    registry = MultiModelRegistry(model_operation_timeout=0.05)
+    registry = MultiModelRegistry(model_operation_timeout=5)
     old = await registry.load(sum_model_settings) if replacement else None
 
     def initialise(settings):
@@ -62,11 +63,13 @@ async def test_abandoned_load_never_publishes(
         single._model_initialiser = initialise
         single._on_model_load = registry._on_model_load
 
+    registry._model_operation_timeout = 0.05
     attempt = asyncio.create_task(registry.load(sum_model_settings))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await wait_for_event_or_task(entered, attempt)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(attempt), 5)
+        registry._model_operation_timeout = 5
         if old is not None:
             assert await registry.get_model(old.name, old.version) is old
             assert old.ready
@@ -87,13 +90,17 @@ async def test_abandoned_load_never_publishes(
         assert retry.ready
         assert await registry.get_model(retry.name, retry.version) is retry
     finally:
+        registry._model_operation_timeout = 5
         release.set()
         await asyncio.gather(attempt, return_exceptions=True)
         if sum_model_settings.name in registry._models:
             await registry.unload(sum_model_settings.name)
 
 
-async def test_failed_load_cleanup_remains_owned(sum_model_settings, monkeypatch):
+@pytest.mark.parametrize("by_version", [False, True])
+async def test_failed_load_cleanup_remains_owned(
+    sum_model_settings, monkeypatch, by_version
+):
     # Purpose: Combine preparation failure with failed resource cleanup.
     # Expect: The primary cause and cleanup error must both remain observable, and retry
     # cannot bypass the retained failure.
@@ -117,12 +124,21 @@ async def test_failed_load_cleanup_remains_owned(sum_model_settings, monkeypatch
         await registry.load(sum_model_settings)
     assert failure.value.__cause__ is primary
     assert failure.value.cleanup_error is cleanup
+    assert registry.has_load_failure(sum_model_settings)
     assert await registry.get_models() == []
     assert sum_model_settings.name in registry._models
     with pytest.raises(RuntimeError, match="resource still live"):
         await registry.load(sum_model_settings)
+    assert registry.has_load_failure(sum_model_settings)
     monkeypatch.setattr(model, "unload", SumModel.unload.__get__(model))
-    await registry.unload(sum_model_settings.name)
+    if by_version:
+        await registry.unload_version(
+            sum_model_settings.name, sum_model_settings.version
+        )
+    else:
+        await registry.unload(sum_model_settings.name)
+    assert sum_model_settings.name not in registry._models
+    assert registry.has_load_failure(sum_model_settings)
 
 
 async def test_unload_timeout_retains_cleanup(sum_model_settings, monkeypatch):
@@ -131,7 +147,7 @@ async def test_unload_timeout_retains_cleanup(sum_model_settings, monkeypatch):
     # one retained cleanup instead of running it twice.
     # Method: Pause unload with events, let its waiter time out, start a second waiter
     # and release the original cleanup; count unload calls.
-    registry = MultiModelRegistry(model_operation_timeout=0.05)
+    registry = MultiModelRegistry(model_operation_timeout=5)
     model = await registry.load(sum_model_settings)
     entered, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -144,11 +160,13 @@ async def test_unload_timeout_retains_cleanup(sum_model_settings, monkeypatch):
         return True
 
     monkeypatch.setattr(model, "unload", unload)
+    registry._model_operation_timeout = 0.05
     operation = asyncio.create_task(registry.unload(model.name))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await wait_for_event_or_task(entered, operation)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(operation), 5)
+        registry._model_operation_timeout = 5
         assert await registry.get_models() == []
         assert model.name in registry._models
         repeated = asyncio.create_task(registry.unload(model.name))
@@ -156,11 +174,15 @@ async def test_unload_timeout_retains_cleanup(sum_model_settings, monkeypatch):
         await asyncio.wait_for(repeated, 5)
         assert calls == 1
     finally:
+        registry._model_operation_timeout = 5
         release.set()
         await asyncio.gather(operation, return_exceptions=True)
 
 
-async def test_retry_waits_for_abandoned_preparation(sum_model_settings, monkeypatch):
+@pytest.mark.parametrize("prepared", [True, False])
+async def test_retry_waits_for_abandoned_preparation(
+    sum_model_settings, monkeypatch, prepared
+):
     # Purpose: Exercise retry while an abandoned candidate is still preparing.
     # Expect: The retry must wait for settlement and cleanup, then publish a distinct
     # ready instance.
@@ -168,16 +190,23 @@ async def test_retry_waits_for_abandoned_preparation(sum_model_settings, monkeyp
     # release the barrier and compare model identities and cleanup events.
     registry = MultiModelRegistry(model_operation_timeout=0.05)
     entered, release, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaning, release_cleanup = asyncio.Event(), asyncio.Event()
     abandoned = SumModel(sum_model_settings)
 
     async def load():
         entered.set()
         await release.wait()
-        return True
+        return prepared
 
     async def unload():
+        cleaning.set()
+        await release_cleanup.wait()
         cleaned.set()
         return True
+
+    def initialise_retry(settings):
+        assert cleaned.is_set()
+        return SumModel(settings)
 
     monkeypatch.setattr(abandoned, "load", load)
     monkeypatch.setattr(abandoned, "unload", unload)
@@ -185,26 +214,31 @@ async def test_retry_waits_for_abandoned_preparation(sum_model_settings, monkeyp
     attempt = asyncio.create_task(registry.load(sum_model_settings))
     retry = None
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await wait_for_event_or_task(entered, attempt)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(attempt), 5)
+        assert not registry.has_load_failure(sum_model_settings)
         registry._model_operation_timeout = 5
-        registry._models[abandoned.name]._model_initialiser = SumModel
+        registry._models[abandoned.name]._model_initialiser = initialise_retry
         retry = asyncio.create_task(registry.load(sum_model_settings))
         await asyncio.sleep(0)
         assert not retry.done()
         release.set()
+        await asyncio.wait_for(cleaning.wait(), 5)
+        release_cleanup.set()
         current = await asyncio.wait_for(retry, 5)
-        assert cleaned.is_set()
         assert current is not abandoned
         assert current.ready
+        assert not registry.has_load_failure(sum_model_settings)
         assert await registry.get_model(current.name, current.version) is current
     finally:
         release.set()
+        release_cleanup.set()
         await asyncio.gather(
             attempt, *([retry] if retry else []), return_exceptions=True
         )
-        await registry.unload(sum_model_settings.name)
+        if sum_model_settings.name in registry._models:
+            await registry.unload(sum_model_settings.name)
 
 
 async def test_postcommit_cleanup_failure_keeps_replacement(
@@ -227,6 +261,7 @@ async def test_postcommit_cleanup_failure_keeps_replacement(
     current = await registry.get_model(old.name, old.version)
     assert current is not old
     assert current.ready
+    assert not registry.has_load_failure(sum_model_settings)
     monkeypatch.setattr(old, "unload", SumModel.unload.__get__(old))
     await registry.unload(old.name)
 
@@ -263,7 +298,7 @@ async def test_failure_preserves_unrelated_names_versions_and_default(
     # exact committed instances and readiness.
     # Method: Load those controls, block replacement preparation with events and query
     # each lookup after its deadline.
-    registry = MultiModelRegistry(model_operation_timeout=0.05)
+    registry = MultiModelRegistry(model_operation_timeout=5)
     versions = []
     for version in ["1", "2", None]:
         settings = sum_model_settings.model_copy(deep=True)
@@ -282,17 +317,21 @@ async def test_failure_preserves_unrelated_names_versions_and_default(
 
     monkeypatch.setattr(failed, "load", load)
     registry._models[failed.name]._model_initialiser = lambda _: failed
+    registry._model_operation_timeout = 0.05
     operation = asyncio.create_task(registry.load(failed.settings))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await wait_for_event_or_task(entered, operation)
+        done, _ = await asyncio.wait({operation}, timeout=5)
+        assert operation in done, "replacement load did not reach its deadline"
         with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(operation), 5)
+            await operation
         for model in versions[:2]:
             assert await registry.get_model(model.name, model.version) is model
             assert model.ready
         assert await registry.get_model(failed.name) is versions[-1]
         assert await registry.get_model(other.name) is other_model
     finally:
+        registry._model_operation_timeout = 5
         release.set()
         await asyncio.gather(operation, return_exceptions=True)
         await registry.unload(failed.name)
@@ -318,15 +357,18 @@ async def test_interrupted_cleanup_does_not_cancel_native_preparation(
 
     def native_prepare():
         loop.call_soon_threadsafe(entered.set)
-        release.wait()
-        finished.set()
+        try:
+            assert release.wait(10), "native preparation was not released"
+        finally:
+            finished.set()
 
     async def load():
         await asyncio.to_thread(native_prepare)
         return True
 
     async def unload():
-        assert finished.is_set()
+        if entered.is_set():
+            assert finished.is_set()
         unloaded.set()
         return True
 
@@ -336,9 +378,12 @@ async def test_interrupted_cleanup_does_not_cancel_native_preparation(
     attempt = asyncio.create_task(registry.load(sum_model_settings))
     retry = None
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        done, _ = await asyncio.wait({attempt}, timeout=5)
+        assert attempt in done, "load did not reach its deadline"
         with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(attempt), 5)
+            await attempt
+        # The executor can start retained preparation after the caller times out.
+        await asyncio.wait_for(entered.wait(), 5)
         cleanup = registry._models[model.name]._cleanup_tasks[model]
         cleanup.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -351,12 +396,15 @@ async def test_interrupted_cleanup_does_not_cancel_native_preparation(
         release.set()
         await asyncio.wait_for(retry, 5)
         assert unloaded.is_set()
+        assert not registry.has_load_failure(sum_model_settings)
     finally:
         release.set()
         await asyncio.gather(
             attempt, *([retry] if retry else []), return_exceptions=True
         )
-        await asyncio.wait_for(asyncio.to_thread(finished.wait), 5)
+        registry._model_operation_timeout = 5
+        if model.name in registry._models:
+            await asyncio.wait_for(registry.unload(model.name), 10)
 
 
 async def test_version_unload_waits_for_abandoned_preparation(
@@ -368,7 +416,7 @@ async def test_version_unload_waits_for_abandoned_preparation(
     # unload then succeeds.
     # Method: Hold version 1 past its deadline, time out unload of version 2, release
     # preparation and repeat unload with a generous bound.
-    registry = MultiModelRegistry(model_operation_timeout=0.05)
+    registry = MultiModelRegistry(model_operation_timeout=5)
     healthy_settings = sum_model_settings.model_copy(deep=True)
     healthy_settings.parameters.version = "2"
     healthy = await registry.load(healthy_settings)
@@ -384,9 +432,10 @@ async def test_version_unload_waits_for_abandoned_preparation(
 
     monkeypatch.setattr(partial, "load", load)
     registry._models[healthy.name]._model_initialiser = lambda _: partial
+    registry._model_operation_timeout = 0.05
     attempt = asyncio.create_task(registry.load(failed_settings))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await wait_for_event_or_task(entered, attempt)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(attempt), 5)
         with pytest.raises(asyncio.TimeoutError):
@@ -398,6 +447,7 @@ async def test_version_unload_waits_for_abandoned_preparation(
         await registry.unload_version(healthy.name, "2")
         assert await registry.get_models() == []
     finally:
+        registry._model_operation_timeout = 5
         release.set()
         await asyncio.gather(attempt, return_exceptions=True)
         if healthy.name in registry._models:

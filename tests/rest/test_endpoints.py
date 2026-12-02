@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from pytest_lazyfixture import lazy_fixture
 
@@ -9,6 +11,8 @@ from mlserver.batching.adaptive import AdaptiveBatcher
 from mlserver.handlers import DataPlane
 from mlserver.settings import ModelSettings
 from mlserver.model import MLModel
+from mlserver.parallel.errors import NoWorkersAvailable
+from mlserver.parallel.model import ParallelModel
 from mlserver.registry import MultiModelRegistry
 from mlserver.types import (
     InferenceRequest,
@@ -141,6 +145,62 @@ async def test_infer(
     prediction = InferenceResponse.model_validate(response.json())
     assert len(prediction.outputs) == 1
     assert prediction.outputs[0].data == TensorData(root=[6])
+
+
+async def test_infer_returns_503_when_no_worker_is_eligible(
+    rest_client: AsyncClient,
+    data_plane: DataPlane,
+    sum_model_settings,
+    inference_request,
+    mocker,
+):
+    model = await data_plane._model_registry.get_model(sum_model_settings.name)
+    mocker.patch.object(model, "predict", side_effect=NoWorkersAvailable)
+    response = await rest_client.post(
+        f"/v2/models/{sum_model_settings.name}/versions/"
+        f"{sum_model_settings.version}/infer",
+        json=inference_request.model_dump(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "No workers are currently available to handle requests."
+    }
+
+
+async def test_infer_returns_503_when_real_pool_has_no_ready_workers(
+    rest_client: AsyncClient,
+    data_plane: DataPlane,
+    sum_model_settings: ModelSettings,
+    inference_request: InferenceRequest,
+):
+    model = await data_plane._model_registry.get_model(sum_model_settings.name)
+    assert isinstance(model, ParallelModel)
+    dispatcher = model._dispatcher
+    # Keep the real pool and REST path, but make every worker in this pool
+    # ineligible for this request. Restore the dispatcher state before teardown.
+    ready_workers = dispatcher._ready_workers.copy()
+    dispatcher._ready_workers.clear()
+    dispatcher._reset_round_robin()
+
+    try:
+        response = await asyncio.wait_for(
+            rest_client.post(
+                f"/v2/models/{sum_model_settings.name}/versions/"
+                f"{sum_model_settings.version}/infer",
+                json=inference_request.model_dump(),
+            ),
+            timeout=5,
+        )
+    finally:
+        dispatcher._ready_workers.clear()
+        dispatcher._ready_workers.update(ready_workers)
+        dispatcher._reset_round_robin()
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "No workers are currently available to handle requests."
+    }
 
 
 async def test_infer_single_adaptive_batch_preserves_output_parameters(

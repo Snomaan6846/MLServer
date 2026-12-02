@@ -30,13 +30,15 @@ not establish lifetime ownership for every accepted inference request.
 | Registered | A frontend lookup can find the instance. A fresh loading entry can be registered before it is ready. |
 | Prepared | Runtime loading and load hooks have succeeded for the candidate. A replacement can be prepared without being committed. |
 | Committed | This instance/configuration is the selected generation. Replacement publication occurs before releasing the displaced instance. |
-| Ready | The model's readiness flag is set. Public server readiness also follows existing startup and empty-registry settings. |
+| Ready | The lifecycle flag records successful loading. For a parallel model, public readiness also requires a routable worker and, when using ZeroMQ, a working response receiver. |
 | Routable worker | The dispatcher may select this worker. Quarantine removes eligibility even when committed frontend settings remain intact. |
 | Retired | The instance has lost serving eligibility; it may still own resources or unfinished cleanup. |
 | Released | Cleanup has completed, or native process exit and parent-resource retirement have been confirmed. Removing a dictionary entry is insufficient evidence. |
 
-For example, a published replacement can be ready while its pool is quarantined
-after an unacknowledged cleanup update. An abandoned candidate can be absent from
+For example, a published replacement retains its loaded state while its pool is
+quarantined after an unacknowledged cleanup update. Its model readiness probe
+returns false. Its repository index row, when included, reports `UNAVAILABLE`
+until the pool can serve again. An abandoned candidate can be absent from
 lookups while its native preparation remains owned. Observability must preserve
 these distinctions.
 
@@ -257,7 +259,7 @@ that native code, a thread, or a worker process stopped.
 | Load fails before commit | Only the failed instance is removed. The previous instance and settings remain committed. |
 | Runtime preparation exceeds the deadline | The exact preparation task stays owned; the instance is removed from serving, and cleanup waits for preparation to settle. Later mutations join this recovery before changing that name. |
 | Unload starts | Serving eligibility is removed before cleanup. A retained cleanup task owns the exact instance independently of its waiter. |
-| Cleanup fails | The error and instance remain owned. Loads report that failure; explicit unload retries cleanup. A load failure keeps its primary cause, and exposes `ModelLoadError.cleanup_error` when synchronous cleanup also fails. |
+| Cleanup fails | The registry retains the error and instance. Loads report the retained failure, and explicit unload retries cleanup. When a load and its synchronous cleanup both fail with ordinary exceptions, the registry raises `ModelLoadError` with the load error as its cause and the cleanup error in `cleanup_error`. A group containing a fatal exception such as `GeneratorExit` propagates directly if raised by the load or during cleanup of an ordinary load failure. |
 
 Local runtime preparation runs in an owned asyncio task. A blocked event loop
 cannot deliver deadlines; a native call must return before Python can act. If an

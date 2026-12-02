@@ -1,3 +1,5 @@
+from asyncio import CancelledError
+
 from fastapi import status
 
 from ..model import MLModel
@@ -50,7 +52,16 @@ class WorkerError(MLServerError):
         https://github.com/SeldonIO/MLServer/issues/881
     """
 
-    def __init__(self, exc: BaseException):
+    def __init__(
+        self,
+        exc: BaseException,
+        *,
+        deadline_expired: bool = False,
+        settlement_pending: bool = False,
+    ):
+        # The parent receives this wrapper across IPC, without the original type.
+        self._interrupted = isinstance(exc, CancelledError) or deadline_expired
+        self._settlement_pending = settlement_pending
         msg = str(exc)
         if isinstance(exc, BaseException):
             exc_class = exc.__class__

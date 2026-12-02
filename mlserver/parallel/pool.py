@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from prometheus_client import Counter
 
 from ..model import MLModel
-from ..registry import _model_load_hooks_active
+from ..registry import _LoadObserver, _LoadOutcome, _model_load_hook
 from ..utils import defer_cancellation, with_operation_lock, create_task_independent
 from ..types import InferenceRequest, InferenceResponse
 from ..settings import Settings, ModelSettings
@@ -26,10 +26,45 @@ from .messages import (
     ModelUpdateMessage,
     ModelUpdateType,
 )
-from .dispatcher import Dispatcher
+from .dispatcher import DispatchUpdateSettlement, Dispatcher
 
 
 PredictMethod = Callable[[InferenceRequest], Awaitable[InferenceResponse]]
+
+
+def _merge_load_outcomes(
+    current: _LoadOutcome | None, later: _LoadOutcome | None
+) -> _LoadOutcome | None:
+    """Prefer any confirmed failure over an interrupted or successful outcome."""
+    if current is not None and current.error is not None and not current.interrupted:
+        return current
+    if later is not None and later.error is not None and not later.interrupted:
+        return later
+    return later or current
+
+
+class _RecoveryObservers(list[_LoadObserver]):
+    """Load observers that can receive confirmed failures before rollback settles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settled = False
+        self.outcome: _LoadOutcome | None = None
+        self.deferred_loads = 0
+        self.late_outcome: _LoadOutcome | None = None
+
+    def settle_late(self, outcome: _LoadOutcome) -> None:
+        self.late_outcome = _merge_load_outcomes(self.outcome, outcome)
+        if self.settled or (
+            self.late_outcome is not None
+            and self.late_outcome.error is not None
+            and not self.late_outcome.interrupted
+        ):
+            for observer in list(self):
+                observer(self.late_outcome)
+            self.clear()
+
+
 InferencePoolHook = Callable[[Worker], Awaitable[None]]
 
 
@@ -439,7 +474,7 @@ class InferencePool:
             assert worker.pid is not None
             if not worker.queues_retired:
                 self._closing_workers[id(worker)] = worker
-            self._dispatcher.on_worker_stop(worker, -1)
+            self._dispatcher.revoke_worker(worker, -1)
             return None
         return worker
 
@@ -453,7 +488,7 @@ class InferencePool:
         self._unstarted_workers.discard(worker)
         failures: list[BaseException] = []
         try:
-            self._dispatcher.on_worker_stop(worker, -1)
+            self._dispatcher.revoke_worker(worker, -1)
         except (Exception, asyncio.CancelledError) as error:
             failures.append(error)
         # Close joins accepted startup and sweeps these retained workers. If it
@@ -469,6 +504,11 @@ class InferencePool:
                     )
                 if worker.pid is not None and worker.exitcode is None:
                     raise RuntimeError(f"Worker {worker.pid} has not confirmed exit")
+                if worker.pid is not None:
+                    try:
+                        self._dispatcher.retire_worker_load_settlements(worker.pid)
+                    except (Exception, asyncio.CancelledError) as error:
+                        failures.append(error)
                 await worker.retire_queues(self._settings.parallel_workers_timeout)
             except (Exception, asyncio.CancelledError) as error:
                 failures.append(error)
@@ -549,13 +589,13 @@ class InferencePool:
                 model_settings=model.settings,  # type: ignore
                 rollback=reload,
             )
-            await self._dispatch_owned(load_message)
+            await self._dispatch_owned(load_message, model)
             prepared = load_message
             if self._closing:
                 raise InferencePoolUnavailable(self.name)
             self._retired_models.discard(model)
             parallel_model = self._wrap(model)
-            if _model_load_hooks_active.get():
+            if _model_load_hook.get() is not None:
                 # The pool hook is preparation, not frontend publication. Replay
                 # waits for the registry to finish every subsequent hook as well.
                 self._staged[parallel_model] = (
@@ -606,8 +646,10 @@ class InferencePool:
         self._release_stage(model)
 
     def _recover_prepared(self, message: ModelUpdateMessage) -> None:
-        dispatch = asyncio.get_running_loop().create_future()
-        dispatch.set_result(None)
+        dispatch: asyncio.Future[DispatchUpdateSettlement] = (
+            asyncio.get_running_loop().create_future()
+        )
+        dispatch.set_result(DispatchUpdateSettlement([]))
         self._begin_recovery(dispatch, message)
 
     @with_operation_lock(lambda self, *args, **kwargs: self._operation_lock)
@@ -662,18 +704,112 @@ class InferencePool:
             if self._recovery_task is task:
                 self._recovery_task = None
 
-    async def _dispatch_owned(self, message: ModelUpdateMessage) -> None:
+    async def _dispatch_owned(
+        self, message: ModelUpdateMessage, candidate: MLModel | None = None
+    ) -> None:
         # A frontend deadline cannot cancel an update already delivered to an
         # independent process. Keep the response waiter until it settles.
+        observers = _RecoveryObservers()
+
+        def late_settled(outcome: _LoadOutcome) -> None:
+            observers.settle_late(outcome)
+
+        def register_observer(on_settled: _LoadObserver) -> None:
+            # Diagnostic notification does not release recovery ownership.
+            # A late frontend observer must receive any already-known failure,
+            # even while rollback or another diagnostic obligation is pending.
+            outcome = _merge_load_outcomes(observers.outcome, observers.late_outcome)
+            if (
+                outcome is not None
+                and outcome.error is not None
+                and not outcome.interrupted
+            ) or (
+                observers.settled
+                and (
+                    observers.deferred_loads == 0 or observers.late_outcome is not None
+                )
+            ):
+                on_settled(outcome)
+                return
+            observers.append(on_settled)
+
+        hook = _model_load_hook.get()
+
+        def remember_load_settlement(error: BaseException) -> None:
+            if hook is None or hook.owner is None or candidate is None:
+                return
+            hook.remember(error, register_observer)
+            if isinstance(error, asyncio.CancelledError) and hook.owner.cancelling():
+                # A callback can run in a child TaskGroup task. Its
+                # CancelledError is not guaranteed to be the same object that
+                # reaches the frontend hook, so retain an identity key for the
+                # exact candidate when the frontend owner is also cancelling.
+                # A hook that handles its own child cancellation must not
+                # attribute that child to the frontend attempt.
+                hook.cancelled_candidates[id(candidate)] = register_observer
+
+        if (
+            message.update_type == ModelUpdateType.Load
+            and candidate is not None
+            and hook is not None
+            and hook.owner is not None
+        ):
+            # Register before the worker update is delivered. A retained worker
+            # preparation may settle before the normal response reaches the
+            # parent queue; the dispatcher buffers that message until recovery
+            # reports how many workers were retained.
+            self._dispatcher.register_load_settlement(message.id, late_settled)
+
         dispatch = asyncio.create_task(self._dispatcher.dispatch_update(message))
+        settlement: DispatchUpdateSettlement | None = None
         try:
-            await asyncio.shield(dispatch)
-        except (Exception, asyncio.CancelledError):
-            self._begin_recovery(dispatch, message)
+            settlement = await asyncio.shield(dispatch)
+            if message.update_type == ModelUpdateType.Load:
+                self._dispatcher.configure_load_settlement(
+                    message.id,
+                    settlement.deferred_loads,
+                    settlement.deferred_workers,
+                )
+            if settlement.primary_error is not None:
+                if (
+                    message.update_type == ModelUpdateType.Load
+                    and settlement.load_outcome is not None
+                    and settlement.load_outcome.interrupted
+                ):
+                    # Preserve the primary error and mark the load as
+                    # uncertain so the frontend does not record a confirmed
+                    # model failure for a worker deadline/transport stop.
+                    setattr(settlement.primary_error, "_interrupted", True)
+                elif (
+                    message.update_type == ModelUpdateType.Load
+                    and settlement.load_outcome is not None
+                    and settlement.load_outcome.error is not None
+                    and getattr(settlement.primary_error, "_interrupted", False)
+                ):
+                    # A different worker may have confirmed a runtime load
+                    # failure even when the first error was an interruption.
+                    # Keep the primary exception for the caller, but let the
+                    # registry record the confirmed aggregate outcome.
+                    setattr(settlement.primary_error, "_interrupted", False)
+                raise settlement.primary_error
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, asyncio.CancelledError) or (
+                message.update_type == ModelUpdateType.Load
+                and settlement is not None
+                and settlement.deferred_loads > 0
+            ):
+                remember_load_settlement(error)
+            self._begin_recovery(dispatch, message, observers)
+            raise
+        except BaseException:
+            self._dispatcher.forget_load_settlement(message.id)
             raise
 
     def _begin_recovery(
-        self, dispatch: asyncio.Future, message: ModelUpdateMessage
+        self,
+        dispatch: asyncio.Future[DispatchUpdateSettlement],
+        message: ModelUpdateMessage,
+        observers: _RecoveryObservers | None = None,
     ) -> None:
         self._quarantined_workers.update(self._dispatcher._ready_workers)
         logger.debug("Starting model-update recovery on %s", self.name)
@@ -684,7 +820,7 @@ class InferencePool:
         async def recover():
             if previous is not None:
                 await previous
-            await self._recover_update(dispatch, message)
+            await self._recover_update(dispatch, message, observers)
 
         self._recovery_task = create_task_independent(recover())
         self._recovery_task.add_done_callback(self._recovery_done)
@@ -699,38 +835,86 @@ class InferencePool:
 
     async def _recover_update(
         self,
-        dispatch: asyncio.Future,
+        dispatch: asyncio.Future[DispatchUpdateSettlement],
         message: ModelUpdateMessage,
+        observers: _RecoveryObservers | None = None,
     ) -> None:
         failed = None
+        settlement: DispatchUpdateSettlement | None = None
         try:
-            await dispatch
+            settlement = await dispatch
+            failed = settlement.primary_error if settlement is not None else None
         except (Exception, asyncio.CancelledError) as error:
             failed = error
-        if self._closing:
-            return
-        if message.update_type == ModelUpdateType.Load:
-            # Settlement alone is insufficient: partial success may have left
-            # staged instances on some workers. Restore the old committed state
-            # with acknowledged cleanup before allowing any routing or replay.
-            await self._dispatcher.dispatch_update(
-                ModelUpdateMessage(
-                    update_type=ModelUpdateType.Unload,
-                    model_settings=message.model_settings,  # type: ignore
-                    rollback=message.rollback,
+            self._dispatcher.forget_load_settlement(message.id)
+        try:
+            if message.update_type == ModelUpdateType.Load:
+                if settlement is not None:
+                    if isinstance(observers, _RecoveryObservers):
+                        observers.deferred_loads = settlement.deferred_loads
+                    self._dispatcher.configure_load_settlement(
+                        message.id,
+                        settlement.deferred_loads,
+                        settlement.deferred_workers,
+                    )
+            if self._closing:
+                return
+            if message.update_type == ModelUpdateType.Load:
+                # Settlement alone is insufficient: partial success may have left
+                # staged instances on some workers. Restore the old committed state
+                # with acknowledged cleanup before allowing any routing or replay.
+                rollback_settlement = await self._dispatcher.dispatch_update(
+                    ModelUpdateMessage(
+                        update_type=ModelUpdateType.Unload,
+                        model_settings=message.model_settings,  # type: ignore
+                        rollback=message.rollback,
+                    )
                 )
-            )
-        elif failed is not None:
-            # An unacknowledged unload is unsafe to replay by name: a second
-            # unload could remove the replacement which the first committed.
-            # Preserve ownership and the failure instead of guessing state.
-            raise failed
-        if not self._closing and asyncio.current_task() is self._recovery_task:
-            for pid, worker in self._quarantined_workers.items():
-                if self._workers.get(pid) is worker:
-                    self._dispatcher.on_worker_ready(worker)
-            self._quarantined_workers.clear()
-            logger.debug("Completed model-update recovery on %s", self.name)
+                if rollback_settlement.primary_error is not None:
+                    raise rollback_settlement.primary_error
+            elif failed is not None:
+                # An unacknowledged unload is unsafe to replay by name: a second
+                # unload could remove the replacement which the first committed.
+                # Preserve ownership and the failure instead of guessing state.
+                raise failed
+            if not self._closing and asyncio.current_task() is self._recovery_task:
+                for pid, worker in self._quarantined_workers.items():
+                    if self._workers.get(pid) is worker:
+                        self._dispatcher.on_worker_ready(worker)
+                self._quarantined_workers.clear()
+                logger.debug("Completed model-update recovery on %s", self.name)
+        finally:
+            if observers is not None:
+                outcome = (
+                    settlement.load_outcome
+                    if settlement is not None
+                    and message.update_type == ModelUpdateType.Load
+                    else None
+                )
+                if isinstance(observers, _RecoveryObservers):
+                    observers.outcome = outcome
+                    observers.settled = True
+                    if observers.late_outcome is not None:
+                        observers.late_outcome = _merge_load_outcomes(
+                            observers.outcome, observers.late_outcome
+                        )
+                        outcome = observers.late_outcome
+                    notify = (
+                        not observers.deferred_loads
+                        or (
+                            outcome is not None
+                            and outcome.error is not None
+                            and not outcome.interrupted
+                        )
+                        or observers.late_outcome is not None
+                    )
+                else:
+                    notify = True
+                if notify:
+                    for observer in list(observers or []):
+                        observer(outcome)
+                    if isinstance(observers, _RecoveryObservers):
+                        observers.clear()
 
     def has_model(self, model_settings: ModelSettings) -> bool:
         return self._worker_registry.has_model(model_settings)
@@ -892,7 +1076,7 @@ class InferencePool:
             # On failed/uncertain close the environment remains owned above.
             self._env.close()
 
-    async def _close_workers(self):
+    async def _close_workers(self) -> None:
         cleanup_errors: list[BaseException] = []
         for worker in list(self._unstarted_workers):
             if worker.pid is not None:
@@ -925,7 +1109,10 @@ class InferencePool:
             # parent queue retirement are confirmed. A kill is only a request.
             try:
                 if self._owned_dispatcher is not None:
-                    self._dispatcher.on_worker_stop(worker, -1)
+                    # Revoke routing immediately, but leave deferred load
+                    # obligations correlated until the response channel has
+                    # drained or dispatcher shutdown invalidates them.
+                    self._dispatcher.revoke_worker(worker, -1)
             except (Exception, asyncio.CancelledError) as error:
                 # Revocation/socket cleanup failure must not skip confirming
                 # this child's exit or attempting independent worker cleanup.

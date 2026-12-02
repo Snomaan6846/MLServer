@@ -12,9 +12,38 @@ from mlserver.errors import (
     ModelUnloadError,
 )
 from mlserver.registry import MultiModelRegistry, SingleModelRegistry, model_initialiser
+from mlserver.registry import (
+    _LoadObserver,
+    _LoadOutcome,
+    _ModelLoadHook,
+    _model_load_hook,
+)
+from mlserver.parallel.errors import WorkerError
 from mlserver.settings import ModelSettings, ModelParameters
 
 from .fixtures import SlowModel, SumModel
+
+
+def patch_model_load(mocker, registry, model_settings, load):
+    """Patch the registry initializer so reloads use the test instance method.
+
+    Patching the class from ``ModelSettings.implementation`` is fragile when
+    development-mode module reloads replace that class object. Patching the
+    initializer keeps the test attached to the concrete registry owner.
+    """
+    if isinstance(registry, MultiModelRegistry):
+        owner = registry._models.get(model_settings.name, registry)
+    else:
+        owner = registry
+
+    initialiser = owner._model_initialiser
+
+    def initialise(settings):
+        model = initialiser(settings)
+        model.load = load
+        return model
+
+    return mocker.patch.object(owner, "_model_initialiser", side_effect=initialise)
 
 
 @pytest.fixture
@@ -109,12 +138,12 @@ async def test_reload_model(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def controlled_load(model: SlowModel) -> bool:
+    async def controlled_load() -> bool:
         started.set()
         await release.wait()
         return True
 
-    mocker.patch.object(SlowModel, "load", new=controlled_load)
+    patch_model_load(mocker, model_registry, sum_model_settings, controlled_load)
     existing_model = await model_registry.get_model(sum_model_settings.name)
     reload_task = asyncio.create_task(model_registry.load(sum_model_settings))
     await started.wait()
@@ -301,6 +330,414 @@ async def test_model_load_error(
     assert models[0].name == "sum-model"
 
 
+@pytest.mark.parametrize("error_type", [CancelledError, ValueError])
+async def test_initialiser_error_finishes_initial_load_attempt(
+    sum_model_settings, error_type
+):
+    error = error_type("initialization failed")
+    owner = None
+
+    def initialise(settings):
+        nonlocal owner
+        owner = registry._models[settings.name]
+        raise error
+
+    registry = MultiModelRegistry(model_initialiser=initialise)
+    async with asyncio.timeout(5):
+        with pytest.raises(error_type) as raised:
+            await registry.load(sum_model_settings)
+
+    assert raised.value is error
+    assert owner is not None
+    assert not owner._initial_loads
+    assert not owner._cleanup_tasks
+    assert owner.empty()
+    assert not registry._models
+    assert not list(await registry.get_models())
+    assert registry.has_load_failure(sum_model_settings) is (
+        error_type is not CancelledError
+    )
+
+
+async def test_initial_load_failures_are_scoped_per_version(
+    sum_model_settings: ModelSettings,
+):
+    registry = SingleModelRegistry(sum_model_settings)
+    first = registry._begin_initial_load("1")
+    second = registry._begin_initial_load("2")
+
+    registry._finish_initial_load(first, failed=True)
+
+    assert registry._load_failures == {(sum_model_settings.name, "1")}
+    assert second in registry._initial_loads["2"].pending
+
+    registry._finish_initial_load(second, failed=False)
+
+    assert registry._load_failures == {(sum_model_settings.name, "1")}
+    assert not registry._initial_loads
+
+
+async def test_stale_initial_load_attempt_cannot_record_failure(
+    sum_model_settings: ModelSettings,
+):
+    registry = SingleModelRegistry(sum_model_settings)
+    version = "1"
+    key = (sum_model_settings.name, version)
+    first = registry._begin_initial_load(version)
+    second = registry._begin_initial_load(version)
+
+    registry._finish_initial_load(first, failed=True)
+
+    assert not registry._load_failures
+    assert second in registry._initial_loads[version].pending
+
+    registry._finish_initial_load(second, failed=True)
+
+    assert registry._load_failures == {key}
+    assert not registry._initial_loads
+
+
+async def test_redirected_publication_revokes_stale_version_authority(
+    sum_model_settings: ModelSettings,
+):
+    registry = SingleModelRegistry(sum_model_settings)
+    stale = registry._begin_initial_load("2")
+    redirected = registry._begin_initial_load("1")
+    model_settings = sum_model_settings.model_copy(
+        deep=True, update={"parameters": ModelParameters(version="2")}
+    )
+    model = SumModel(model_settings)
+    registry._load_failures.add((sum_model_settings.name, "2"))
+
+    await registry._publish_model(model, None, redirected)
+    registry._finish_initial_load(stale, failed=True)
+
+    assert (sum_model_settings.name, "2") not in registry._load_failures
+
+
+async def test_missing_catalog_entry_invalidates_pending_initial_load(
+    sum_model_settings: ModelSettings,
+):
+    registry = SingleModelRegistry(sum_model_settings)
+    attempt = registry._begin_initial_load("1")
+    assert not registry.empty()
+
+    registry._forget_missing_initial_loads(set())
+    registry._finish_initial_load(attempt, failed=True)
+
+    assert not registry._load_failures
+    assert not registry._initial_loads
+    assert registry.empty()
+
+
+async def test_pending_initial_load_keeps_registry_attached(
+    sum_model_settings: ModelSettings,
+):
+    registry = MultiModelRegistry()
+    single = SingleModelRegistry(
+        sum_model_settings, load_failures=registry._load_failures
+    )
+    registry._models[sum_model_settings.name] = single
+    attempt = single._begin_initial_load("1")
+
+    await registry.unload(sum_model_settings.name)
+
+    assert registry._models[sum_model_settings.name] is single
+    registry.forget_missing_load_failures([])
+    single._finish_initial_load(attempt, failed=True)
+    attempted_settings = sum_model_settings.model_copy(
+        deep=True, update={"parameters": ModelParameters(version="1")}
+    )
+    assert not registry.has_load_failure(attempted_settings)
+
+    await registry.unload(sum_model_settings.name)
+    assert sum_model_settings.name not in registry._models
+
+
+async def test_interrupted_worker_load_does_not_record_failure(
+    sum_model_settings: ModelSettings,
+):
+    class InterruptedWorkerLoad(Exception):
+        _interrupted = True
+
+    async def interrupted_load(_model: MLModel) -> MLModel:
+        raise InterruptedWorkerLoad("worker deadline")
+
+    registry = MultiModelRegistry(on_model_load=[interrupted_load])
+
+    with pytest.raises(InterruptedWorkerLoad):
+        await registry.load(sum_model_settings)
+
+    assert not registry.has_load_failure(sum_model_settings)
+
+
+@pytest.mark.parametrize("superseded", [None, "retry", "catalog-removal"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_worker_deadline_retains_attempt_after_frontend_cleanup(
+    sum_model_settings: ModelSettings, superseded, cleanup_fails, grouped
+):
+    observers: list[_LoadObserver] = []
+    primary = WorkerError(
+        TimeoutError(), deadline_expired=True, settlement_pending=True
+    )
+    caller_error: BaseException = (
+        BaseExceptionGroup("load", [asyncio.CancelledError(), primary])
+        if grouped
+        else primary
+    )
+    first = True
+
+    async def interrupted_load(model: MLModel) -> MLModel:
+        nonlocal first
+        if first:
+            first = False
+            hook = _model_load_hook.get()
+            assert hook is not None
+            hook.remember(primary, observers.append)
+            raise caller_error
+        return model
+
+    cleanup_error = RuntimeError("cleanup failed")
+
+    async def unload(model: MLModel) -> MLModel:
+        nonlocal cleanup_fails
+        if cleanup_fails:
+            cleanup_fails = False
+            raise cleanup_error
+        return model
+
+    registry = MultiModelRegistry(
+        on_model_load=[interrupted_load], on_model_unload=[unload]
+    )
+    try:
+        expected_error: type[BaseException] = type(caller_error)
+        if cleanup_fails:
+            expected_error = ModelLoadError
+        with pytest.raises(expected_error) as raised:
+            await registry.load(sum_model_settings)
+        if expected_error is ModelLoadError:
+            assert raised.value.__cause__ is caller_error
+            assert getattr(raised.value, "cleanup_error", None) is not None
+            assert getattr(raised.value, "_interrupted", False)
+        else:
+            assert raised.value is caller_error
+        single = registry._models[sum_model_settings.name]
+        await single._drain_cleanup(retry=True)
+        assert not registry.has_load_failure(sum_model_settings)
+        assert single._initial_loads
+        assert len(observers) == 1
+
+        if superseded == "retry":
+            published = await registry.load(sum_model_settings)
+        elif superseded == "catalog-removal":
+            registry.forget_missing_load_failures([])
+            registry.forget_missing_load_failures([sum_model_settings])
+
+        observers[0](_LoadOutcome(error=ValueError("late runtime rejection")))
+        assert registry.has_load_failure(sum_model_settings) == (superseded is None)
+        assert not single._initial_loads
+        if superseded == "retry":
+            assert (
+                await registry.get_model(published.name, published.version) is published
+            )
+    finally:
+        await registry.unload(sum_model_settings.name)
+
+
+@pytest.mark.parametrize("stage", ["hook", "preparation"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("cleanup_failure", ["none", "ordinary", "group", "fatal"])
+async def test_base_exception_group_load_cleans_exact_candidate(
+    sum_model_settings, stage, mixed, cleanup_failure, monkeypatch
+) -> None:
+    leaves: list[BaseException] = [asyncio.CancelledError()]
+    if mixed:
+        leaves.append(ValueError("rejected"))
+    primary = BaseExceptionGroup("load", leaves)
+    secondary: BaseException = RuntimeError("cleanup failed")
+    if cleanup_failure == "group":
+        secondary = BaseExceptionGroup("cleanup", [asyncio.CancelledError(), secondary])
+    elif cleanup_failure == "fatal":
+        secondary = BaseExceptionGroup("cleanup", [GeneratorExit()])
+    cleanup_fails = cleanup_failure != "none"
+    candidate = SumModel(sum_model_settings)
+    cleaned = []
+
+    async def prepare():
+        raise primary
+
+    async def hook(model):
+        assert model is candidate
+        raise primary
+
+    async def unload():
+        nonlocal cleanup_fails
+        if cleanup_fails:
+            cleanup_fails = False
+            raise secondary
+        cleaned.append(candidate)
+        return True
+
+    monkeypatch.setattr(candidate, "unload", unload)
+    if stage == "preparation":
+        monkeypatch.setattr(candidate, "load", prepare)
+    registry = MultiModelRegistry(
+        model_initialiser=lambda _: candidate,
+        on_model_load=[hook] if stage == "hook" else [],
+    )
+    expected: type[BaseException] = (
+        ModelLoadError
+        if cleanup_failure in ("ordinary", "group")
+        else BaseExceptionGroup
+    )
+    single = None
+    async with asyncio.timeout(10):
+        try:
+            with pytest.raises(expected) as raised:
+                await registry.load(sum_model_settings)
+            if cleanup_failure != "none":
+                if cleanup_failure == "fatal":
+                    assert raised.value is secondary
+                else:
+                    assert isinstance(raised.value, ModelLoadError)
+                    assert raised.value.__cause__ is primary
+                    assert raised.value.cleanup_error is secondary
+                    assert bool(getattr(raised.value, "_interrupted", False)) == (
+                        not mixed
+                    )
+                single = registry._models[candidate.name]
+                assert candidate in single._cleanup_tasks
+                assert cleaned == []
+            else:
+                assert raised.value is primary
+                assert cleaned == [candidate]
+                assert candidate.name not in registry._models
+            assert registry.has_load_failure(sum_model_settings) is mixed
+            with pytest.raises(ModelNotFound):
+                await registry.get_model(candidate.name, candidate.version)
+        finally:
+            if candidate.name in registry._models:
+                await registry.unload(candidate.name)
+        assert cleaned == [candidate]
+        if single is not None:
+            assert not single._cleanup_tasks
+            assert not single._cleanup_preparations
+            assert not single._initial_loads
+        assert candidate.name not in registry._models
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("hashable", [False, True], ids=["unhashable", "hashable"])
+async def test_hook_error_preserves_primary(
+    sum_model_settings, cleanup_fails, hashable
+) -> None:
+    class UnhashableError(ValueError):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    error_type = ValueError if hashable else UnhashableError
+    primary = error_type("original hook rejection")
+    if not hashable:
+        with pytest.raises(TypeError):
+            hash(primary)
+    candidates: list[MLModel] = []
+    cleaned: list[MLModel] = []
+
+    async def load(model):
+        candidates.append(model)
+        raise primary
+
+    async def unload(model):
+        nonlocal cleanup_fails
+        if cleanup_fails:
+            cleanup_fails = False
+            raise RuntimeError("cleanup failed")
+        cleaned.append(model)
+        return model
+
+    registry = MultiModelRegistry(on_model_load=[load], on_model_unload=[unload])
+    expected: type[Exception] = ModelLoadError if cleanup_fails else error_type
+    try:
+        with pytest.raises(expected) as raised:
+            await registry.load(sum_model_settings)
+        if expected is ModelLoadError:
+            assert isinstance(raised.value, ModelLoadError)
+            assert raised.value.__cause__ is primary
+            assert raised.value.cleanup_error is not None
+        else:
+            assert raised.value is primary
+            assert len(cleaned) == 1
+            assert cleaned[0] is candidates[0]
+            assert sum_model_settings.name not in registry._models
+        with pytest.raises(ModelNotFound):
+            await registry.get_model(
+                sum_model_settings.name, sum_model_settings.version
+            )
+        assert registry.has_load_failure(sum_model_settings)
+    finally:
+        single = registry._models.get(sum_model_settings.name)
+        if single is not None:
+            await single._drain_cleanup(retry=True)
+            await registry.unload(sum_model_settings.name)
+
+
+def test_hook_observers_use_exception_identity():
+    class EqualError(Exception):
+        __hash__ = None
+
+        def __eq__(self, other):
+            raise AssertionError("exception equality must not be evaluated")
+
+    first, second = EqualError("same"), EqualError("same")
+    first_observer, second_observer = [], []
+    hook = _ModelLoadHook(None)
+    hook.remember(first, first_observer.append)
+    hook.remember(second, second_observer.append)
+    assert hook.observer_for(first) == first_observer.append
+    assert hook.observer_for(second) == second_observer.append
+    assert hook.observer_for(EqualError("same")) is None
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ("success", "success"),
+        ("success", "interrupted"),
+        ("interrupted", "success"),
+        ("success", "failure"),
+        ("failure", "success"),
+    ],
+)
+def test_group_observer_waits_for_successes_but_forwards_any_failure(outcomes):
+    first = WorkerError(TimeoutError(), deadline_expired=True)
+    second = WorkerError(TimeoutError(), deadline_expired=True)
+    hook = _ModelLoadHook(None)
+    callbacks = []
+    hook.remember(first, callbacks.append)
+    hook.remember(second, callbacks.append)
+    group = ExceptionGroup("outer", [first, ExceptionGroup("inner", [second])])
+    observe = hook.observer_for(group)
+    assert observe is not None
+    observed = []
+    observe(observed.append)
+    failure = _LoadOutcome(error=ValueError("confirmed rejection"))
+    results = {
+        "success": _LoadOutcome(),
+        "interrupted": _LoadOutcome(interrupted=True),
+        "failure": failure,
+    }
+    callbacks[0](results[outcomes[0]])
+    assert observed == ([failure] if outcomes[0] == "failure" else [])
+    callbacks[1](results[outcomes[1]])
+    assert len(observed) == 1
+    if "failure" in outcomes:
+        assert observed[0] is failure
+    else:
+        assert observed[0].error is None
+        assert observed[0].interrupted == ("interrupted" in outcomes)
+
+
 async def test_load_error_with_cleanup_failure_preserves_original_error(
     load_error_model_settings: ModelSettings,
 ):
@@ -327,6 +764,30 @@ async def test_load_error_with_cleanup_failure_preserves_original_error(
         await registry.get_model()
 
 
+async def test_interrupted_load_with_cleanup_failure_stays_uncertain(
+    sum_model_settings: ModelSettings,
+):
+    class InterruptedWorkerLoad(Exception):
+        _interrupted = True
+
+    async def interrupted_load(_model: MLModel) -> MLModel:
+        raise InterruptedWorkerLoad("worker deadline")
+
+    async def failing_unload(_model: MLModel) -> MLModel:
+        raise RuntimeError("cleanup failed")
+
+    registry = SingleModelRegistry(
+        sum_model_settings,
+        on_model_load=[interrupted_load],
+        on_model_unload=[failing_unload],
+    )
+
+    with pytest.raises(ModelLoadError):
+        await registry.load(sum_model_settings)
+
+    assert not registry._load_failures
+
+
 async def test_cancelled_load_settles_and_marks_model_ready(
     model_registry: MultiModelRegistry, mocker
 ):
@@ -334,12 +795,12 @@ async def test_cancelled_load_settles_and_marks_model_ready(
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    async def controlled_load(model: SlowModel) -> bool:
+    async def controlled_load() -> bool:
         started.set()
         await finish.wait()
         return True
 
-    mocker.patch.object(SlowModel, "load", new=controlled_load)
+    patch_model_load(mocker, model_registry, slow_model_settings, controlled_load)
 
     load_task = asyncio.create_task(model_registry.load(slow_model_settings))
     await started.wait()
@@ -370,12 +831,12 @@ async def test_cancelled_reload_settles_and_replaces_model(
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    async def controlled_load(model: SlowModel) -> bool:
+    async def controlled_load() -> bool:
         started.set()
         await finish.wait()
         return True
 
-    mocker.patch.object(SlowModel, "load", new=controlled_load)
+    patch_model_load(mocker, model_registry, sum_model_settings, controlled_load)
     old_model = await model_registry.get_model(sum_model_settings.name)
     reload_task = asyncio.create_task(model_registry.load(sum_model_settings))
     await started.wait()
@@ -455,13 +916,13 @@ async def test_single_model_registry_load_cancellation_settles(
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    async def controlled_load(model: MLModel) -> bool:
+    async def controlled_load() -> bool:
         started.set()
         await finish.wait()
         return True
 
-    mocker.patch.object(SumModel, "load", new=controlled_load)
     registry = SingleModelRegistry(sum_model_settings)
+    patch_model_load(mocker, registry, sum_model_settings, controlled_load)
     load_task = asyncio.create_task(registry.load(sum_model_settings))
     await started.wait()
     loading_model = await registry.get_model()
@@ -487,12 +948,12 @@ async def test_single_model_registry_reload_cancellation_settles(
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    async def controlled_load(model: MLModel) -> bool:
+    async def controlled_load() -> bool:
         started.set()
         await finish.wait()
         return True
 
-    mocker.patch.object(SumModel, "load", new=controlled_load)
+    patch_model_load(mocker, registry, sum_model_settings, controlled_load)
     reload_task = asyncio.create_task(registry.load(sum_model_settings))
     await started.wait()
 

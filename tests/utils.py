@@ -23,6 +23,26 @@ from mlserver.types import RepositoryIndexResponse, InferenceRequest, InferenceR
 TEST_TRUSTED_RUNTIMES_ARTIFACT_ENV = "MLSERVER_TEST_TRUSTED_RUNTIMES_ARTIFACT_PATH"
 
 
+async def wait_for_event_or_task(
+    entered: asyncio.Event, operation: asyncio.Task, timeout: float = 5
+) -> None:
+    """Require stage entry, surfacing an operation that ends before reaching it."""
+    waiter = asyncio.create_task(entered.wait())
+    try:
+        await asyncio.wait(
+            (waiter, operation), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if entered.is_set():
+            return
+        if operation.done():
+            await operation
+            raise AssertionError("operation completed before entering the stage")
+        raise TimeoutError("operation did not enter the stage before the watchdog")
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 def get_available_ports(n: int = 1) -> list[int]:
     ports: set[int] = set()
 
