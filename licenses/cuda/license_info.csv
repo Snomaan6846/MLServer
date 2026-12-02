@@ -43,6 +43,7 @@
 "python-dotenv","1.0.1","BSD License"
 "python-multipart","0.0.32","Apache-2.0"
 "pytz","2024.2","MIT License"
+"pyzmq","27.3.0","BSD-3-Clause"
 "six","1.16.0","MIT License"
 "starlette","1.6.0","BSD-3-Clause"
 "starlette_exporter","0.23.0","Apache License 2.0"

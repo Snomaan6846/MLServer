@@ -300,8 +300,11 @@ class Worker(Process):
             with model_context(model.settings):
                 # A single-shot stream fallback: the frontend's
                 # task-local bypass mark cannot cross IPC, so the
-                # request carries its meaning; hold the mark here so
-                # a batcher-wrapped method runs the model directly.
+                # request carries its meaning. Workers never install
+                # batchers themselves (batching lives in the frontend
+                # processes); the mark is held here defensively for
+                # any model wrapper installed through the pool's
+                # on_worker_load hooks that consults it.
                 bypass_token = None
                 if request.skip_batching:
                     bypass_token = _AdaptiveBatcherStreamingTask.set(

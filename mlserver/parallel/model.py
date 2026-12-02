@@ -78,8 +78,10 @@ class ParallelModel(MLModel):
             method_args=args,
             method_kwargs=kwargs,
             # A single-shot stream fallback holds the batcher-bypass
-            # mark in this task; the worker-side batcher cannot see a
-            # frontend task-local, so carry the meaning explicitly.
+            # mark in this task so the FRONTEND-side batcher (batching
+            # lives here, never in workers) runs predict directly. The
+            # task-local mark cannot cross IPC, so the request carries
+            # its meaning for the worker to re-establish defensively.
             skip_batching=is_streaming_bypass_active(),
         )
 
@@ -111,9 +113,10 @@ class ParallelModel(MLModel):
         if not is_env_model and type(self._model).predict is MLModel.predict:
             raise self._streaming_unsupported_error()
         try:
-            # The fallback's predict dispatch must bypass the
-            # worker-side batcher: hold the bypass mark across each
-            # advance so _send carries skip_batching on the dispatch.
+            # Hold the bypass mark across each advance so the
+            # batcher-wrapped predict (wrapped in this, the frontend
+            # process) runs directly instead of joining a batch, and
+            # _send carries skip_batching on the dispatch.
             async for response in _bypass_aiter(MLModel.predict_stream(self, payloads)):
                 yield response
         except WorkerError as error:
