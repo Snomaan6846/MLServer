@@ -1034,3 +1034,80 @@ async def test_infer_stream_pooled_streaming_only_rejected(
     )
     assert "parallel inference pool cannot serve" in response.text
     assert "parallel_workers = 0" in response.text
+
+
+@pytest.fixture
+async def supervisor_with_loop_log(
+    supervisor_settings: Settings, model_folder: Path, tmp_path: Path
+) -> AsyncGenerator[tuple[FrontendSupervisor, Path], None]:
+    """A supervisor whose frontends write their loop-type diagnostic
+    to a file (via logging_settings → apply_logging_file in
+    configure_logger), immune to pytest's fd-capture rotation."""
+    log_file = tmp_path / "frontend_loops.log"
+    supervisor_settings.logging_settings = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {
+            "file": {
+                "class": "logging.FileHandler",
+                "filename": str(log_file),
+                "formatter": "plain",
+            }
+        },
+        "formatters": {"plain": {"format": "%(message)s"}},
+        "loggers": {
+            "mlserver": {"handlers": ["file"], "level": "INFO", "propagate": False}
+        },
+    }
+
+    models = [
+        ModelSettings.parse_file(
+            str(model_folder / "sum-model" / "model-settings.json")
+        ),
+    ]
+    sup = FrontendSupervisor(supervisor_settings, models)
+    task = asyncio.create_task(sup.start())
+    # Test-only handle (setattr keeps the typed surface clean).
+    setattr(sup, "_test_startup_task", task)
+    try:
+        yield sup, log_file
+    finally:
+        await sup.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_spawned_frontend_runs_uvloop(
+    supervisor_with_loop_log: tuple[FrontendSupervisor, Path],
+    supervisor_settings: Settings,
+):
+    """A real supervisor-spawned frontend must run uvloop — the same
+    event loop as the direct server and the inference workers. The
+    frontend's loop-type diagnostic goes to a file handler (applied by
+    configure_logger in _run_frontend before asyncio.run), immune to
+    pytest's fd-capture rotation with async fixtures. This catches
+    both mutations on real spawned frontends: install_uvloop removed →
+    the line says asyncio; configure_logger removed → the pre-MLServer
+    line never reaches the file."""
+    try:
+        import uvloop  # noqa: F401
+    except ImportError:
+        pytest.skip("uvloop not installed")
+
+    sup, log_file = supervisor_with_loop_log
+    base_url = f"http://{supervisor_settings.host}:{supervisor_settings.http_port}"
+    await _wait_ready(base_url, getattr(sup, "_test_startup_task", None))
+    await _infer(base_url, "sum-model", [1, 1, 1])
+
+    content = log_file.read_text() if log_file.exists() else ""
+    loop_lines = [line for line in content.splitlines() if "event loop" in line]
+    assert loop_lines, (
+        f"no event-loop log line in {log_file} — configure_logger is "
+        f"not called before asyncio.run in _run_frontend. "
+        f"File content: {content[:300]}"
+    )
+    for line in loop_lines:
+        assert "uvloop" in line, (
+            f"frontend is not running uvloop: {line} — "
+            "install_uvloop_event_loop() is not called before asyncio.run()"
+        )

@@ -27,7 +27,9 @@ from .utils import (
     generate_uuid,
     consume_send_failure,
     _shared_listening_sockets,
+    install_uvloop_event_loop,
 )
+from .logging import configure_logger
 from .rest.server import _NOT_ACCEPTING
 
 from .parallel.registry import ENV_HASH_ATTR, InferencePoolRegistry
@@ -183,6 +185,13 @@ def _run_frontend(
         peer_loads = (rest_peer_loads, frontend_id)
 
     async def _main() -> None:
+        # Production diagnostic: the running loop type, so operators
+        # can verify loop parity with the direct server from logs.
+        logger.info(
+            "Frontend %s event loop: %s",
+            frontend_id,
+            type(asyncio.get_running_loop()).__module__,
+        )
         shared_pool = SharedPoolRegistry(
             settings,
             frontend_id=frontend_id,
@@ -226,6 +235,20 @@ def _run_frontend(
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _sigterm_handler)
+
+    # Same event loop as the direct server (cli/main.py) and the
+    # inference workers (parallel/worker.py): without this, spawned
+    # frontends run the standard selector loop while the direct server
+    # runs uvloop — changing frontend_workers changes both the process
+    # count and the event loop serving each request. The helper falls
+    # back to standard asyncio when uvloop is unavailable.
+    install_uvloop_event_loop()
+    # Same pattern as the worker's spawn entry (worker.py): configure
+    # logging before the loop starts so _main()'s diagnostic lines (and
+    # every frontend INFO log before MLServer construction) are emitted.
+    # The handler-name guard in configure_logger makes the later
+    # MLServer.__init__ configuration idempotent.
+    configure_logger(settings)
 
     try:
         asyncio.run(_main())
