@@ -384,3 +384,33 @@ class PidModel(MLModel):
                 )
             ],
         )
+
+
+class SlowPidModel(PidModel):
+    """PidModel whose predict briefly sleeps and returns one row per
+    input row.
+
+    Used by placement tests that need a formed batch to still be in
+    flight when the next one selects its worker (least-in-flight
+    dispatch is only observable while a worker is occupied). The
+    output scales with the merged batch's input so the batcher can
+    split the reply back to individual requests (a fixed [1]-shaped
+    output splits to empty outputs for every request but the first).
+    """
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        await asyncio.sleep(0.05)
+        # The batcher concatenates requests along axis 0, so the row
+        # count of the first input is the batch's request count.
+        rows = payload.inputs[0].shape[0]
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="pid",
+                    datatype="INT64",
+                    shape=[rows],
+                    data=[os.getpid()] * rows,
+                )
+            ],
+        )

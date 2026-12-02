@@ -187,3 +187,26 @@ def test_frontend_workers_within_parallel_workers_no_warning(caplog):
     assert not any(
         "exceeds parallel_workers" in message for message in caplog.messages
     ), "fw <= pw must not warn"
+
+
+def test_supervisor_boundary_rejects_frontend_workers_1():
+    """The supervisor itself refuses frontend_workers=1: a bypassed
+    Settings object (built programmatically, skipping the settings
+    validators) must not spawn a zero-parallelism supervisor."""
+    from mlserver.frontend import FrontendSupervisor
+
+    # model_construct bypasses every validator: only the supervisor's
+    # own boundary check stands between it and an fw=1 spawn.
+    bypassed = Settings.model_construct(frontend_workers=1)
+    with pytest.raises(ValueError, match="frontend_workers must be 0"):
+        FrontendSupervisor(bypassed)
+
+
+def test_supervisor_boundary_accepts_0_and_2():
+    """The boundary check must not over-reject: 0 (the supervisor is
+    never used there) and 2 (a valid supervised count) construct
+    without error — construction alone spawns nothing."""
+    from mlserver.frontend import FrontendSupervisor
+
+    FrontendSupervisor(Settings())
+    FrontendSupervisor(Settings.model_construct(frontend_workers=2))

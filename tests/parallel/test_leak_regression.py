@@ -175,23 +175,104 @@ class TestReleaseProcess:
         for proc in procs:
             _release_frontend_process(proc)
 
-        # A released process must stay observably DEAD, never raise:
-        # the monitor's death scan observes procs that a
+        # A released process must stay observably DEAD through the
+        # supervisor's observation boundary, never raise: the
+        # monitor's death scan observes procs that a
         # terminate-for-restart confirmation already released, and an
-        # AttributeError there killed the monitor and orphaned the
-        # slot's replacement (the regression this pins).
+        # exception there killed the monitor and orphaned the slot's
+        # replacement (the regression this pins). The raw Process
+        # object may raise after release (closed) — the tolerance in
+        # _process_exited and _proc_exitcode is the contract.
         for proc in procs:
             assert _process_exited(proc) is True
-            assert proc.is_alive() is False
-            # exitcode stays readable through the stand-in: the
-            # best-known code when the releaser had one, a plain-exit
-            # 0 reading when it did not (an unknown status reads as
-            # exited, never as running).
-            assert proc.exitcode in (None, 0, -9, 1)
+            # The tolerant exit-code read resolves every state
+            # (foreign-reaped None, closed raise) to a value the
+            # foreign-exit stash lookup covers.
+            from mlserver.frontend import _proc_exitcode
+
+            assert _proc_exitcode(proc) in (None, -9)
         # And a second release of an already-released proc is a no-op.
         for proc in procs:
-            _release_frontend_process(proc, -9)
-            assert proc.exitcode == -9
+            _release_frontend_process(proc)
+            assert _process_exited(proc) is True
+
+    def test_release_helper_never_releases_a_live_process(self):
+        """Negative case: the sentinel live-guard. A live process's
+        close() raises ValueError, and the fallback must bail out on
+        the unreadable sentinel — releasing a live child would fire
+        its Popen finalizer and close the sentinel of a running
+        process (the monitor would then read it dead and restart
+        storm)."""
+        import multiprocessing
+
+        from mlserver.frontend import _release_frontend_process, _process_exited
+
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(target=_leak_test_child)
+        proc.start()
+        time.sleep(1.0)
+        try:
+            _release_frontend_process(proc)
+            # Still alive and observably so: the release was refused.
+            assert _process_exited(proc) is False
+            # The process runs unharmed.
+            assert proc.sentinel is not None
+            # The refused release must NOT unregister the live process
+            # from multiprocessing's children registry — unregistering
+            # would let its finalizer close the sentinel of a running
+            # process when the last reference drops (the live-guard's
+            # purpose).
+            import multiprocessing.process
+
+            assert proc in multiprocessing.process._children, (
+                "live process was unregistered from _children — "
+                "the live-guard was removed or bypassed"
+            )
+        finally:
+            proc.terminate()
+            proc.join(timeout=10)
+
+    def test_release_helper_survives_children_registry_shape_change(self):
+        """Edge case: the one private-API touch (the _children
+        discard) is guarded — a CPython shape change degrades to a
+        logged warning and fd retention, never a crash."""
+        import multiprocessing
+        import multiprocessing.process
+
+        from mlserver.frontend import _release_frontend_process
+
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(target=_leak_test_child)
+        proc.start()
+        time.sleep(1.0)
+        pid = proc.pid
+        os.kill(pid, signal.SIGKILL)
+        # Foreign reap (NOT proc.join): the pool's SIGCHLD waitpid(-1)
+        # wins the race in production, leaving the Process object's
+        # poll() permanently blind (ECHILD → None → is_alive() reads
+        # True). This is the only path that forces close() into the
+        # ValueError fallback where the guarded discard executes —
+        # join() would let the object reap its own child and close()
+        # would succeed, never reaching the code under test.
+        os.waitpid(pid, 0)
+        time.sleep(0.3)
+
+        # Simulate the shape change: the discard raises AttributeError.
+        real_children = multiprocessing.process._children
+        try:
+
+            class _BrokenRegistry:
+                def discard(self, item):
+                    raise AttributeError("_children shape changed")
+
+            multiprocessing.process._children = (
+                _BrokenRegistry()  # type: ignore[assignment]
+            )
+            # The foreign-reap path: close() raised (blind corpse),
+            # sentinel readable, discard raises — must not propagate.
+            _release_frontend_process(proc)
+        finally:
+            multiprocessing.process._children = real_children
 
 
 class TestForeignExitStash:

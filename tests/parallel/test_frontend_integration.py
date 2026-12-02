@@ -842,9 +842,14 @@ async def test_pool_startup_failure_leaves_no_orphans(
     assert spawned, "no frontend processes were spawned before the failure"
 
     # Every frontend process must be gone (no orphans on the ports).
+    # The observation boundary, not raw Process methods: the supervisor's
+    # stop() already released the objects, and a released (closed) object
+    # raises on join/is_alive — the tolerance in _process_exited is the
+    # supported way to observe a released frontend.
+    from mlserver.frontend import _process_exited, _proc_pid
+
     for proc in spawned:
-        proc.join(timeout=5)
-        assert not proc.is_alive(), f"frontend {proc.pid} orphaned"
+        assert _process_exited(proc), f"frontend {_proc_pid(proc)} orphaned"
 
 
 async def test_grpc_serves_through_shared_frontends(model_folder: Path):

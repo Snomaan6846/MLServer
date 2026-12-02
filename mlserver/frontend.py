@@ -49,133 +49,100 @@ from .parallel.shared import (
 
 
 def _process_exited(proc: "multiprocessing.process.BaseProcess") -> bool:
-    """True once the process has exited, regardless of who reaps it.
-
-    ``is_alive()`` goes permanently blind when another reaper already
-    consumed the corpse: the shared pool's SIGCHLD handler waitpids
-    ``-1`` (reaping ANY child, frontends included) before filtering by
-    pool membership, and ``Popen.poll()`` maps the resulting ECHILD to
-    ``None`` — which ``is_alive()`` reads as still-running. The
-    sentinel pipe is readable from the moment the child exits, no
-    matter who reaps the corpse, so it stays a reliable exit signal.
-    """
-    if not proc.is_alive():
-        return True
-    from multiprocessing.connection import wait as connection_wait
-
-    return bool(connection_wait([proc.sentinel], timeout=0))
-
-
-class _DeadPopen:
-    """Inert Popen stand-in installed on a released Process.
-
-    A released Process can still be observed by paths that did not
-    perform the release (the monitor's death scan sees a frontend that
-    a terminate-for-restart confirmation already released). With
-    ``_popen`` deleted, ``is_alive``/``exitcode``/``sentinel`` raise
-    AttributeError — which killed the monitor loop and orphaned the
-    slot's replacement (found by
-    test_startup_apply_failure_exits_and_recovers_slot). Every
-    observable reads as exited instead.
-    """
-
-    def __init__(self, exit_code: "int | None", pid: "int | None") -> None:
-        # The honest status: None when the releaser did not know it
-        # (a later observer resolves it through the registry's stash).
-        self.exitcode = exit_code
-        self.pid = pid
-        # Never readable; every check short-circuits on is_alive()
-        # before touching the sentinel.
-        self.sentinel = -1
-
-    def poll(self, flag: int = 0) -> int:
-        # Non-None means exited (the Process.close/join contract): an
-        # unknown code reads as a plain exit rather than "running".
-        return self.exitcode if self.exitcode is not None else 0
-
-    def is_alive(self) -> bool:
-        return False
-
-    def wait(self, timeout: "float | None" = None) -> int:
-        return self.poll()
-
-    def close(self) -> None:
-        pass
-
-
-def _install_dead_stand_in(
-    proc: "multiprocessing.process.BaseProcess", exit_code: "int | None"
-) -> None:
-    # VERSION COUPLING: this surgery reads CPython 3.12's BaseProcess
-    # internals (_popen's accessor shapes, the _closed flag, the
-    # strong _children set). A Python minor upgrade that changes these
-    # would break it in production while the pinned-runtime tests
-    # change with it — the canary is
-    # TestReleaseProcess.test_release_helper_closes_spawned_process_fds
-    # (it exercises a REAL spawned process through release and
-    # post-release observation; if the stand-in drifts from the
-    # stdlib, its fd-count and observability assertions fail).
-    # pid is read BEFORE overwriting _popen, defensively: the property
-    # runs _check_closed (ValueError on a closed object) and reads
-    # _popen.pid (AttributeError once close() cleared it).
+    """True once the process has exited, regardless of who reaps it."""
     try:
-        pid = proc.pid
+        if not proc.is_alive():
+            return True
+        from multiprocessing.connection import wait as connection_wait
+
+        return bool(connection_wait([proc.sentinel], timeout=0))
+    except (ValueError, AttributeError, OSError):
+        # Closed/unreadable object: released by us, hence exited. The
+        # terminate-for-restart flow depends on this — the monitor
+        # re-observes a proc its confirmation task already released.
+        return True
+
+
+def _proc_exitcode(proc: "multiprocessing.process.BaseProcess") -> "int | None":
+    """A frontend Process's exit code, None when unreadable.
+
+    A released object raises on ``exitcode``; a foreign-reaped corpse
+    reads None. Both resolve to None so the caller's foreign-exit
+    stash lookup covers them — one code path for every state.
+    """
+    try:
+        return proc.exitcode
     except (ValueError, AttributeError):
-        pid = None
-    proc._popen = _DeadPopen(exit_code, pid)  # type: ignore[attr-defined]
-    # close() marks the object closed, after which every check raises
-    # ValueError("process object is closed") — the stand-in must make
-    # them read dead instead.
-    proc._closed = False  # type: ignore[attr-defined]
+        return None
+
+
+def _proc_pid(proc: "multiprocessing.process.BaseProcess") -> "int | None":
+    """A frontend Process's pid, None when unreadable.
+
+    The pid is immutable once assigned but a released (closed) object
+    raises on the property; the monitor re-observes released procs and
+    must not crash reading it (the pid feeds the foreign-exit stash
+    lookup and death logging).
+    """
+    try:
+        return proc.pid
+    except (ValueError, AttributeError):
+        return None
 
 
 def _release_frontend_process(
-    proc: "multiprocessing.process.BaseProcess", exit_code: "int | None" = None
+    proc: "multiprocessing.process.BaseProcess",
 ) -> None:
-    """Release a dead frontend's Process object and its held fds.
-
-    ``Process.close()`` is the supported release, but it raises when
-    the corpse was reaped elsewhere: the pool's SIGCHLD
-    ``waitpid(-1)`` usually wins the race, and the resulting ECHILD
-    makes ``Popen.poll()`` report the process as still running. The
-    fallback drops the same references ``close()`` would have dropped:
-    the Popen (whose weakref finalizer then closes the sentinel and
-    bootstrap pipes) and the ``_children`` registry entry — a strong
-    ``set`` in Python 3.12, so without the discard every frontend ever
-    started is retained forever together with its 2 pipe fds (the
-    +2-fds-per-restart leak).
-
-    The caller must already have confirmed the exit (sentinel
-    readable). The sentinel re-check in the fallback guards against a
-    ``ValueError`` from a genuinely-live process: releasing a live
-    child would fire its Popen finalizer and close the sentinel of a
-    running process. After the release an inert stand-in keeps the
-    process observably dead (see _DeadPopen) — later observers (the
-    monitor's scan, a second sweep) must never see AttributeError.
-    """
+    """Release a dead frontend's Process fds and registry entry."""
+    # Process.close() is the supported release but raises on a
+    # foreign-reaped corpse (the pool's SIGCHLD waitpid(-1) wins the
+    # race; ECHILD makes poll() read "running"). The fallback removes
+    # the object from multiprocessing.process._children — the strong
+    # registry that otherwise retains every frontend with its 2 pipe
+    # fds (the +2-fds-per-restart leak). Once unregistered, the
+    # Popen's finalizer closes both fds.
+    #
+    # The discard is the one irreducible private-API touch: no public
+    # CPython 3.12 API releases a foreign-reaped Process's fds
+    # (verified: active_children() prunes via poll() is not None,
+    # which the ECHILD blindness defeats). Guarded — a shape change
+    # degrades to a logged warning, never a crash; the fd canary
+    # (test_frontend_restarts_release_process_fds) detects it.
+    #
+    # The caller must have confirmed the exit. The sentinel re-check
+    # guards against releasing a genuinely-live process (its Popen
+    # finalizer would close the sentinel of a running process).
     try:
         proc.close()
     except ValueError:
         # Either a foreign-reaped corpse (proceed) or a live process
         # (the sentinel check below bails out).
         pass
-    except AttributeError:
-        # Double release: the stdlib close() is not idempotent (it
-        # deletes _sentinel unconditionally); the object is already
-        # released — normalize to the inert stand-in.
-        _install_dead_stand_in(proc, exit_code)
-        return
     else:
-        _install_dead_stand_in(proc, exit_code)
+        # The supported release closed both fds; observers read the
+        # closed object through _process_exited's tolerance.
         return
     from multiprocessing.connection import wait as connection_wait
 
     if not connection_wait([proc.sentinel], timeout=0):
+        # Live process: close() raised because it is genuinely
+        # running, not because a foreign reaper won the race.
         return
     import multiprocessing.process
 
-    multiprocessing.process._children.discard(proc)  # type: ignore[attr-defined]
-    _install_dead_stand_in(proc, exit_code)
+    try:
+        # The one private touch, empirically irreducible (see the
+        # docstring): unregisters the dead object so its finalizer can
+        # close both held fds once stale references drop.
+        multiprocessing.process._children.discard(proc)  # type: ignore[attr-defined]
+    except AttributeError:
+        logger.warning(
+            "Could not unregister a released frontend process from "
+            "multiprocessing's children registry (CPython internals "
+            "changed?); its pipe fds are retained until interpreter "
+            "exit. Restart-heavy workloads will accumulate 2 fds per "
+            "frontend restart."
+        )
 
 
 def _run_frontend(
@@ -318,6 +285,18 @@ class FrontendSupervisor:
         models_settings: list[ModelSettings] | None = None,
     ) -> None:
         self._settings = settings
+        # The Settings validator rejects frontend_workers=1 at parse
+        # time, but the supervisor is a second entry point: a
+        # programmatically-built Settings object (model_construct, or
+        # a deserialized-then-mutated one) reaches this boundary
+        # unvalidated. Refuse the zero-parallelism topology here too.
+        if settings.frontend_workers == 1:
+            raise ValueError(
+                "frontend_workers must be 0 (the default, direct "
+                "server) or >= 2 (parallel frontends): a value of 1 "
+                "runs the supervisor and control plane without any "
+                "frontend parallelism."
+            )
         self._models_settings = models_settings or []
         self._frontends: dict[int, multiprocessing.process.BaseProcess] = {}
         self._controls: dict[int, Connection] = {}
@@ -1452,13 +1431,11 @@ class FrontendSupervisor:
     def _handle_dead_frontend(
         self, frontend_id: int, proc: multiprocessing.process.BaseProcess
     ) -> None:
-        # The exit code is unrecoverable from a foreign-reaped corpse
-        # (the pool's SIGCHLD waitpid(-1) consumed the status before
-        # this Process object could); the registry stashes exactly
-        # those statuses for this lookup.
-        exit_code = proc.exitcode
+        # The stash resolves foreign-reaped exit statuses (the pool's
+        # SIGCHLD waitpid(-1) consumed them before this object could).
+        exit_code = _proc_exitcode(proc)
         if exit_code is None and self._pool_registry is not None:
-            exit_code = self._pool_registry.pop_foreign_exit(proc.pid or -1)
+            exit_code = self._pool_registry.pop_foreign_exit(_proc_pid(proc) or -1)
         del self._frontends[frontend_id]
         self._observe_live_frontends()
         # The dead frontend's load slot must stop looking least-loaded
@@ -1502,20 +1479,18 @@ class FrontendSupervisor:
                 f"(exit code {exit_code}); "
                 "giving up. Remaining frontends continue serving."
             )
-            _release_frontend_process(proc, exit_code)
+            _release_frontend_process(proc)
             return
 
         logger.warning(
-            f"Frontend {frontend_id} (PID {proc.pid}) died with exit "
+            f"Frontend {frontend_id} (PID {_proc_pid(proc)}) died with exit "
             f"code {exit_code}. Restarting "
             f"(restart {restarts + 1}/{self._settings.frontend_max_restarts})..."
         )
         self._schedule_restart(frontend_id)
         # Last use of the Process object: releases the 2 pipe fds and
         # the multiprocessing._children entry (the restart-storm leak).
-        # The stand-in keeps the proc observably dead for any path
-        # that already released it (a confirm task may have).
-        _release_frontend_process(proc, exit_code)
+        _release_frontend_process(proc)
 
     def _schedule_restart(
         self, frontend_id: int, exclude: "asyncio.Task | None" = None
@@ -1661,7 +1636,7 @@ class FrontendSupervisor:
         await asyncio.to_thread(proc.join, timeout=5)
         if not _process_exited(proc):
             logger.warning(
-                f"Partial frontend {frontend_id} (PID {proc.pid}) did not "
+                f"Partial frontend {frontend_id} (PID {_proc_pid(proc)}) did not "
                 "exit gracefully; killing..."
             )
             try:
@@ -1671,20 +1646,17 @@ class FrontendSupervisor:
             await asyncio.to_thread(proc.join, timeout=5)
         if not _process_exited(proc):
             logger.error(
-                f"Partial frontend {frontend_id} (PID {proc.pid}) did not "
+                f"Partial frontend {frontend_id} (PID {_proc_pid(proc)}) did not "
                 "exit after SIGKILL; shutdown incomplete"
             )
         # The exit is confirmed (or irrecoverably stuck): release the
         # Process object's fds and registry entry either way — a
         # stuck-but-signalled child holds the same resources. The
-        # monitor may observe this same proc after the release: the
-        # inert stand-in keeps every check reading dead, carrying the
-        # best-known exit status (the stash resolves a foreign-reaped
-        # corpse whose own exitcode reads None).
-        exit_code = proc.exitcode
+        # stash resolves the exit status for the monitor's restart.
+        exit_code = _proc_exitcode(proc)
         if exit_code is None and self._pool_registry is not None:
-            exit_code = self._pool_registry.pop_foreign_exit(proc.pid or -1)
-        _release_frontend_process(proc, exit_code)
+            exit_code = self._pool_registry.pop_foreign_exit(_proc_pid(proc) or -1)
+        _release_frontend_process(proc)
 
     def _terminate_frontend_for_restart(
         self,
@@ -1929,12 +1901,15 @@ class FrontendSupervisor:
         The full removal matches ``stop_metrics``, the worker-side
         counterpart.
         """
-        if not self._settings.metrics_endpoint or proc.pid is None:
+        if not self._settings.metrics_endpoint or _proc_pid(proc) is None:
             return
         try:
             from .metrics.prometheus import remove_process_metric_files
 
-            remove_process_metric_files(self._settings, proc.pid)
+            # _proc_pid already checked non-None above; assert for mypy
+            pid = _proc_pid(proc)
+            assert pid is not None
+            remove_process_metric_files(self._settings, pid)
         except Exception:
             logger.debug("Failed marking metrics process dead", exc_info=True)
 
@@ -2021,7 +1996,7 @@ class FrontendSupervisor:
                 _release_frontend_process(proc)
                 continue
             logger.warning(
-                f"Frontend {frontend_id} (PID {proc.pid}) did not "
+                f"Frontend {frontend_id} (PID {_proc_pid(proc)}) did not "
                 f"exit gracefully; killing..."
             )
             try:
@@ -2036,7 +2011,7 @@ class FrontendSupervisor:
             await asyncio.to_thread(proc.join, timeout=5)
             if not _process_exited(proc):
                 logger.error(
-                    f"Frontend {frontend_id} (PID {proc.pid}) did not "
+                    f"Frontend {frontend_id} (PID {_proc_pid(proc)}) did not "
                     "exit after SIGKILL; shutdown incomplete"
                 )
             # Release the Process object's fds and _children entry
