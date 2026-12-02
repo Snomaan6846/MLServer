@@ -278,6 +278,11 @@ async def test_failure_preserves_unrelated_names_versions_and_default(
     other = sum_model_settings.model_copy(deep=True)
     other.name = "other-name"
     other_model = await registry.load(other)
+    # The tightened timeout is the blocked-load stimulus, not a budget for
+    # teardown: under CI load the finally's cleanup unload can exceed it,
+    # and a correctly-reported teardown TimeoutError would fail the test
+    # for a condition it does not measure.
+    original_timeout = registry._model_operation_timeout
     registry._model_operation_timeout = 0.05
     failed = SumModel(versions[0].settings.model_copy(deep=True))
     entered, release = asyncio.Event(), asyncio.Event()
@@ -300,6 +305,7 @@ async def test_failure_preserves_unrelated_names_versions_and_default(
         assert await registry.get_model(failed.name) is versions[-1]
         assert await registry.get_model(other.name) is other_model
     finally:
+        registry._model_operation_timeout = original_timeout
         release.set()
         await asyncio.gather(operation, return_exceptions=True)
         await registry.unload(failed.name)

@@ -703,16 +703,19 @@ async def test_metrics_aggregate_across_frontends(
 
         async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
             await _wait_ready(base_url, task)
-            # Distinct connections spread across the SO_REUSEPORT
-            # frontends; each connection's requests may land on a
-            # different frontend's counter.
             total = 0
             served_by: set[str] = set()
-            # Fresh connections until both frontends have served: four
-            # pooled connections can all reach one frontend (SO_REUSEPORT
-            # hashes by connection), which would make the aggregation
-            # assertion vacuous. Every request still counts toward the
-            # expected delta.
+            # Fresh connections until both frontends have served. The
+            # REST listener is ONE socket shared by fd: a frontend whose
+            # accept loop has not started yet reads as _NOT_ACCEPTING in
+            # the shared load array, so the live peer accepts every
+            # connection — fresh connections cannot force spread, only
+            # scheduler fairness can. The loop is therefore time-bounded
+            # (not request-bounded) with short yields between bursts,
+            # giving a starting frontend's event loop windows to enter
+            # accept and publish its load. Every request still counts
+            # toward the expected delta.
+            spread_deadline = asyncio.get_running_loop().time() + 30.0
             while total < 20 or served_by != {"0", "1"}:
                 async with httpx.AsyncClient(base_url=base_url, timeout=60) as sender:
                     for _ in range(5):
@@ -738,8 +741,12 @@ async def test_metrics_aggregate_across_frontends(
                         # if both frontends actually handled traffic.
                         served_by.add(r.headers.get("x-mlserver-frontend-id", ""))
                         total += 1
-                if total > 200:
-                    break  # bounded: the spread assertion below reports
+                if served_by != {"0", "1"}:
+                    if asyncio.get_running_loop().time() > spread_deadline:
+                        break  # bounded: the spread assertion below reports
+                    # A yield between bursts: the starting frontend's
+                    # event loop needs scheduler windows to enter accept.
+                    await asyncio.sleep(0.05)
         assert served_by == {"0", "1"}, (
             f"requests must spread across both frontends for the "
             f"aggregation assertion to be meaningful, got {served_by}"
