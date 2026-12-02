@@ -179,6 +179,27 @@ def test_endpoints_are_unique_short_strings_and_reject_unsafe_paths(
         transport.create_endpoint(long, "q")
 
 
+async def test_can_send_requires_owner_loop_to_be_running():
+    parent = transport.ParentTransport("unused")
+    receiver = Mock()
+    receiver.done.return_value = False
+    parent._receiver = receiver
+
+    owner = asyncio.get_running_loop()
+    parent._loop = owner
+    assert parent.can_send
+
+    stopped = asyncio.new_event_loop()
+    try:
+        parent._loop = stopped
+        assert not parent.can_send
+        stopped.close()
+        assert not parent.can_send
+    finally:
+        if not stopped.is_closed():
+            stopped.close()
+
+
 @pytest.mark.parametrize("error", [False, True])
 async def test_real_ipc_preserves_request_response_arrays_bytes_and_errors(
     directory: Path, error: bool

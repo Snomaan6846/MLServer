@@ -17,6 +17,48 @@ from mlserver.version import __version__
 from mlserver.types import InferenceRequest, InferenceResponse, Parameters
 from mlserver.settings import ModelSettings, ModelParameters
 from .fixtures import SumModel
+from .utils import wait_for_event_or_task
+
+
+@pytest.mark.parametrize(
+    "outcome", ["entered", "failed", "completed", "cancelled", "both", "pending"]
+)
+async def test_wait_for_event_or_task(outcome):
+    entered, release = asyncio.Event(), asyncio.Event()
+    error = ValueError("failed before stage entry")
+
+    async def run():
+        if outcome in ("entered", "both"):
+            entered.set()
+        if outcome in ("failed", "both"):
+            raise error
+        if outcome == "cancelled":
+            raise asyncio.CancelledError()
+        if outcome != "completed":
+            await release.wait()
+
+    operation = asyncio.create_task(run())
+    try:
+        if outcome in ("entered", "both"):
+            await wait_for_event_or_task(entered, operation)
+        elif outcome == "failed":
+            with pytest.raises(ValueError) as raised:
+                await wait_for_event_or_task(entered, operation)
+            assert raised.value is error
+        elif outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await wait_for_event_or_task(entered, operation)
+        elif outcome == "completed":
+            with pytest.raises(AssertionError, match="before entering"):
+                await wait_for_event_or_task(entered, operation)
+        else:
+            with pytest.raises(TimeoutError, match="watchdog"):
+                await wait_for_event_or_task(entered, operation, timeout=0)
+            assert not operation.done()
+    finally:
+        release.set()
+        await asyncio.gather(operation, return_exceptions=True)
+
 
 test_get_model_uri_paramaters = [
     ("s3://bucket/key", None, "s3://bucket/key"),

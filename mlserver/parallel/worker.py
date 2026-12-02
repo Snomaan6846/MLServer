@@ -16,7 +16,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
-from ..registry import MultiModelRegistry
+from ..registry import (
+    MultiModelRegistry,
+    _LoadOutcome,
+    _is_load_interrupted,
+    _contains_fatal_group_member,
+)
 from ..model import MLModel
 from ..utils import install_uvloop_event_loop, schedule_with_callback
 from ..logging import configure_logger
@@ -32,6 +37,7 @@ from .messages import (
     ModelUpdateType,
     ModelUpdateMessage,
     ModelResponseMessage,
+    ModelLoadSettlementMessage,
 )
 from .utils import terminate_queue, END_OF_QUEUE
 from .logging import logger
@@ -307,10 +313,44 @@ class Worker(Process):
     async def _process_model_update(
         self, update: ModelUpdateMessage
     ) -> ModelResponseMessage:
+        load_cancelled = False
+        settlement_pending = False
+
+        def on_load_settlement_registered() -> None:
+            nonlocal settlement_pending
+            settlement_pending = True
+
+        def on_load_settled(outcome: _LoadOutcome | None) -> None:
+            error = None
+            interrupted = outcome is None or outcome.interrupted
+            if outcome is not None and outcome.error is not None:
+                error = WorkerError(
+                    outcome.error,
+                    deadline_expired=outcome.interrupted,
+                )
+            self._responses.put(
+                ModelLoadSettlementMessage(
+                    id=update.settlement_id or update.id,
+                    exception=error,
+                    interrupted=interrupted,
+                    worker_pid=self.pid,
+                )
+            )
+
+        def on_load_cancel() -> None:
+            nonlocal load_cancelled
+            load_cancelled = True
+
         try:
             model_settings = update.model_settings
             if update.update_type == ModelUpdateType.Load:
-                await self._model_registry.load(model_settings, True)
+                await self._model_registry.load(
+                    model_settings,
+                    True,
+                    _on_cancel=on_load_cancel,
+                    _on_settlement=on_load_settled,
+                    _on_settlement_registered=on_load_settlement_registered,
+                )
             elif update.update_type == ModelUpdateType.Unload:
                 try:
                     await self._model_registry._unload_exact_version(
@@ -325,12 +365,21 @@ class Worker(Process):
                 )
 
             return ModelResponseMessage(id=update.id)
-        except (Exception, CancelledError) as e:
+        except (Exception, CancelledError, BaseExceptionGroup) as e:
+            # Groups may contain cancellation alongside ordinary errors. Reply
+            # for those outcomes, but preserve propagation of fatal exceptions.
+            if _contains_fatal_group_member(e):
+                raise
             logger.exception(
                 "An error occurred processing a model update "
                 f"of type '{update.update_type.name}'."
             )
-            worker_error = WorkerError(e)
+            worker_error = WorkerError(
+                e,
+                deadline_expired=_is_load_interrupted(e)
+                or (load_cancelled and isinstance(e, TimeoutError)),
+                settlement_pending=settlement_pending,
+            )
             return ModelResponseMessage(id=update.id, exception=worker_error)
 
     def send_request(self, request_message: ModelRequestMessage):

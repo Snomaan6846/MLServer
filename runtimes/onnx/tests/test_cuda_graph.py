@@ -91,10 +91,12 @@ class Session:
 
 
 @pytest.fixture
-def device_values(monkeypatch):
+def device_values(
+    monkeypatch,
+) -> tuple[list[str], list[DeviceValue], list[tuple[str, int]]]:
     events: list[str] = []
     allocated: list[DeviceValue] = []
-    devices = []
+    devices: list[tuple[str, int]] = []
 
     def from_numpy(array, device, ordinal):
         devices.append((device, ordinal))
