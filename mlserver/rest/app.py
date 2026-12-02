@@ -6,6 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Receive, Scope, Send
+
 from starlette_exporter import PrometheusMiddleware
 
 from .endpoints import Endpoints, ModelRepositoryEndpoints
@@ -19,6 +22,31 @@ from ..settings import Settings
 from ..handlers import DataPlane, ModelRepositoryHandlers
 from ..types import InferenceResponse
 from ..tracing import get_tracer_provider
+
+
+class _FrontendIdHeaderMiddleware:
+    """Adds the x-mlserver-frontend-id header to every HTTP response."""
+
+    def __init__(self, app: ASGIApp, frontend_id: str) -> None:
+        self.app = app
+        self._frontend_id = frontend_id
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_frontend_id(message) -> None:
+            # Only the response start is modified; body events (including
+            # streaming chunks) pass through unchanged, and receive is
+            # never wrapped — no task coordination around the request.
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).append(
+                    "x-mlserver-frontend-id", self._frontend_id
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_with_frontend_id)
 
 
 class APIRoute(FastAPIRoute):
@@ -279,14 +307,14 @@ def create_app(
 
     frontend_id = os.environ.get("MLSERVER_FRONTEND_ID")
     if frontend_id is not None:
-
-        @app.middleware("http")
-        async def _add_frontend_id_header(request, call_next):
-            # Makes SO_REUSEPORT distribution observable from clients;
-            # only set in multi-frontend mode.
-            response = await call_next(request)
-            response.headers["x-mlserver-frontend-id"] = frontend_id
-            return response
+        # Makes SO_REUSEPORT distribution observable from clients;
+        # only set in multi-frontend mode. A pure ASGI middleware
+        # (wrapping send only) rather than @app.middleware("http"):
+        # BaseHTTPMiddleware routes every request-body chunk through
+        # an anyio task-group race, which profiling showed as extra
+        # scheduling work on large request bodies. Added before the
+        # gzip/CORS/metrics middleware below, so those still wrap it.
+        app.add_middleware(_FrontendIdHeaderMiddleware, frontend_id=frontend_id)
 
     if settings.gzip_enabled:
         # GZip middleware does not work with streaming

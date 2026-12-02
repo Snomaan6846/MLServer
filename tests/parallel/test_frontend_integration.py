@@ -392,6 +392,44 @@ async def test_infer_stream_bypasses_worker_side_batcher(
     ), f"infer returned in {infer_elapsed:.2f}s — batching broken"
 
 
+async def test_stream_response_carries_frontend_id(
+    supervisor: FrontendSupervisor, supervisor_settings: Settings
+):
+    """A streaming (SSE) response carries the x-mlserver-frontend-id
+    header with the serving frontend's ID — the header middleware wraps
+    send only, so streamed body events pass through unchanged while the
+    response start still gains the header."""
+    base_url = f"http://{supervisor_settings.host}:{supervisor_settings.http_port}"
+    await _wait_ready(base_url, getattr(supervisor, "_test_startup_task", None))
+
+    payload = {
+        "inputs": [
+            {
+                "name": "input-0",
+                "shape": [1, 3],
+                "datatype": "INT32",
+                "data": [1, 2, 3],
+            }
+        ]
+    }
+
+    async with httpx.AsyncClient(timeout=INFER_TIMEOUT) as client:
+        response = await client.post(
+            f"{base_url}/v2/models/slow-batched-model/infer_stream",
+            json=payload,
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert b"data: " in response.content
+
+        # Supervisor-assigned frontend IDs are 0-based
+        frontend_id = response.headers.get("x-mlserver-frontend-id")
+        assert frontend_id in {"0", "1"}, (
+            f"streaming response frontend ID is {frontend_id!r}, "
+            "expected one of the two spawned frontends"
+        )
+
+
 async def test_worker_death_is_recovered(
     supervisor: FrontendSupervisor, supervisor_settings: Settings
 ):
@@ -410,7 +448,6 @@ async def test_worker_death_is_recovered(
     # Kill without joining: the registry's installed SIGCHLD reaper must
     # own the waitpid, or the pool never learns the worker died.
     workers[0].kill()
-
     # The upstream pool replaces the worker and replays committed state;
     # the supervisor broadcasts the new incarnation to every frontend.
     # Recovery must reach BOTH frontends: the first passing prediction
