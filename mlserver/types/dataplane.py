@@ -48,6 +48,429 @@ class TensorData(RootModel[list[Any] | Any]):
     def __len__(self):
         return len(self.root)
 
+    def __eq__(self, other: object) -> bool:
+        # RootModel values must compare against bare lists and other
+        # RootModel roots the way downstream assertions expect. An
+        # ndarray root on either side compares element-wise: pydantic's
+        # field comparison would raise on the ambiguous array truth
+        # value (list roots keep standard equality).
+        from numpy import (
+            array_equal,
+            asanyarray,
+            asarray,
+            complexfloating,
+            floating,
+            generic,
+            issubdtype,
+            ma,
+            ndarray,
+        )
+
+        if isinstance(other, RootModel):
+            other = other.root
+        if isinstance(self.root, ndarray) or isinstance(other, ndarray):
+            a_orig, b_orig = self.root, other
+            try:
+                a = asanyarray(a_orig)
+                b = asanyarray(b_orig)
+            except ValueError:
+                # A ragged sequence ([[1], [2, 3]]) cannot match any
+                # ndarray shape — NumPy rejects it during coercion,
+                # before the shape check can reject it.
+                return False
+
+            # Exact element comparison via Python scalars: NumPy's
+            # promotion rounds distinct values to equality in three
+            # ways — int64 vs float64 (2**53 + 1 rounds to 2**53),
+            # int64 vs uint64, and a mixed [2**53 + 1, 0.0] LIST that
+            # asanyarray coerces to float64 before any dtype check
+            # can see the integer. A plain-list operand also carries
+            # its original element TYPES (1 stays an int; it must not
+            # become the string "1" by dtype inference). tolist()
+            # preserves both the values and the nesting exactly.
+            def _exact_tolist(value, nan_as_none=False):
+                if isinstance(value, ndarray):
+                    out = value.tolist()
+                    if nan_as_none:
+                        out = _nan_to_none(out)
+                    return out
+                if isinstance(value, (list, tuple)):
+                    return [_exact_tolist(v) for v in value]
+                # NumPy scalars inside plain sequences: convert to
+                # Python scalars so the comparison never goes through
+                # NumPy's promotion (np.float64(2**53 + 1) compared
+                # with a Python int 2**53 would promote through
+                # float64 and round)
+                if isinstance(value, generic):
+                    return value.item()
+                return value
+
+            def _nan_to_none(value):
+                # The JSON wire form renders NaN as null: an ARRAY
+                # operand equals its parsed-back list form (where the
+                # NaN became None) — the pre-change codec stored that
+                # list, so the round-trip comparison held. Applied to
+                # the array side only, and only when the other
+                # operand is a list; finite values stay distinct from
+                # None, and list-to-list comparison is unchanged.
+                if isinstance(value, list):
+                    return [_nan_to_none(v) for v in value]
+                if isinstance(value, (float, complex)) and value != value:
+                    return None
+                return value
+
+            needs_exact = (
+                a.dtype.kind in "iu"
+                or b.dtype.kind in "iu"
+                or a.dtype.kind == "O"
+                or b.dtype.kind == "O"
+                or isinstance(a_orig, (list, tuple))
+                or isinstance(b_orig, (list, tuple))
+            )
+            # Masked arrays: array_equal drops the masks, so [1, 2]
+            # with mask [False, True] compares equal to [1, 2] with
+            # mask [True, False] — but they serialize differently
+            # ([1, null] vs [null, 2]). Compare mask positions, then
+            # ONLY the visible values: filled(0) would put a
+            # dtype-dependent filler ("0" for Unicode arrays, 0 for
+            # object arrays) at masked positions and make arrays with
+            # matching masks compare unequal.
+            if isinstance(a_orig, ma.MaskedArray) or isinstance(b_orig, ma.MaskedArray):
+                try:
+                    am = ma.asanyarray(a_orig)
+                    bm = ma.asanyarray(b_orig)
+                except ValueError:
+                    # ragged sequence operand (see above)
+                    return False
+                # A PLAIN-list peer is the parsed-back JSON form. The
+                # wire renders masked entries as null (tolist()) and
+                # visible NaN as null (see _nan_to_none) — a masked
+                # array with a visible NaN and a masked entry emits
+                # [null, null], and the parsed form cannot tell the
+                # two apart. Compare the list against the EMITTED
+                # form rather than the mask: the round trip holds,
+                # finite values stay distinct from None, and a None
+                # at a finite position still compares unequal.
+                if isinstance(b_orig, (list, tuple)) and isinstance(
+                    a_orig, ma.MaskedArray
+                ):
+                    return _nan_to_none(am.tolist()) == _exact_tolist(b_orig)
+                if isinstance(a_orig, (list, tuple)) and isinstance(
+                    b_orig, ma.MaskedArray
+                ):
+                    return _nan_to_none(bm.tolist()) == _exact_tolist(a_orig)
+                if not array_equal(ma.getmaskarray(am), ma.getmaskarray(bm)):
+                    return False
+                if needs_exact:
+                    # The visible values from the ORIGINAL operands:
+                    # asanyarray coerces a plain sequence (a mixed
+                    # [2**53 + 1, 0.0] list to float64; [1, "x"] to
+                    # strings under a Unicode peer) before the exact
+                    # comparison can see the original elements. A
+                    # non-masked operand's mask is all-False here (the
+                    # mask check above), so ALL its elements are
+                    # visible, flattened in C order to match
+                    # compressed().
+                    def _visible_flat(value):
+                        if isinstance(value, ma.MaskedArray):
+                            return value.compressed().tolist()
+                        if isinstance(value, ndarray):
+                            # Strip ndarray subclasses BEFORE the
+                            # reshape: a subclass keeps its dimensional
+                            # rules through reshape (an np.matrix
+                            # reshapes to (1, N)), while compressed()
+                            # on the masked operand flattens — the
+                            # comparison would fail on shape, not
+                            # values. asarray strips the subclass;
+                            # asanyarray would preserve it.
+                            return asarray(value).reshape(-1).tolist()
+                        if isinstance(value, (list, tuple)):
+                            flat = []
+
+                            def _flatten(v):
+                                if isinstance(v, (list, tuple)):
+                                    for item in v:
+                                        _flatten(item)
+                                else:
+                                    # NumPy scalars: convert to Python
+                                    # scalars (see _exact_tolist)
+                                    if isinstance(v, generic):
+                                        v = v.item()
+                                    flat.append(v)
+
+                            _flatten(value)
+                            return flat
+                        return [value]
+
+                    return _visible_flat(a_orig) == _visible_flat(b_orig)
+                a_vis = am.compressed()
+                b_vis = bm.compressed()
+                if a_vis.shape != b_vis.shape:
+                    return False
+                # equal_nan only when both sides can hold NaN (the
+                # float/complex kinds): isnan rejects string and
+                # object dtypes. The pre-change public NaN semantics
+                # are reflexive (the encoded form maps NaN to null,
+                # and null == null) — a response containing NaN must
+                # equal itself and its copy.
+                nan_capable = all(
+                    issubdtype(arr.dtype, floating)
+                    or issubdtype(arr.dtype, complexfloating)
+                    for arr in (a_vis, b_vis)
+                )
+                return bool(array_equal(a_vis, b_vis, equal_nan=nan_capable))
+            # Shapes must agree on the exact path: an empty leading
+            # axis makes (0, 2) and (0, 3) — and a bare [] — all
+            # tolist() to the same empty list. array_equal checks
+            # shapes itself on the float path.
+            if needs_exact:
+                if a.shape != b.shape:
+                    return False
+                # NaN on the ARRAY side equals the None of its
+                # parsed-back JSON form (see _nan_to_none): pass the
+                # mapping only for an array operand whose peer is a
+                # list or an object-dtype ndarray (which can hold the
+                # None). Both-list comparisons pass no mapping and
+                # keep standard list semantics; the object-array peer
+                # keeps the comparison transitive — float[nan] ==
+                # [None] == object[None] implies float[nan] ==
+                # object[None].
+                a_roundtrip = isinstance(a_orig, ndarray) and (
+                    isinstance(b_orig, (list, tuple))
+                    or (isinstance(b_orig, ndarray) and b_orig.dtype.kind == "O")
+                )
+                b_roundtrip = isinstance(b_orig, ndarray) and (
+                    isinstance(a_orig, (list, tuple))
+                    or (isinstance(a_orig, ndarray) and a_orig.dtype.kind == "O")
+                )
+                return _exact_tolist(a_orig, a_roundtrip) == _exact_tolist(
+                    b_orig, b_roundtrip
+                )
+            # equal_nan: same dtype-checked guard and NaN-as-null
+            # rationale as the masked branch above.
+            nan_capable = all(
+                issubdtype(arr.dtype, floating)
+                or issubdtype(arr.dtype, complexfloating)
+                for arr in (a, b)
+            )
+            return bool(array_equal(a, b, equal_nan=nan_capable))
+        return bool(self.root == other)
+
+    @staticmethod
+    def _native_render_root(flat, info):
+        # Called only from the INTERNAL render branch (the native
+        # path is gated on the _mlserver_internal_render context
+        # flag): return the ndarray for orjson's OPT_SERIALIZE_NUMPY.
+        # Public dumps never reach here — they take the list path.
+        return flat
+
+    from pydantic import field_validator  # type: ignore[misc]
+
+    @field_validator("root", mode="wrap")
+    @classmethod
+    def _keep_ndarray_root(cls, value, handler):
+        # An ndarray root skips the union validation: the list branch
+        # walks every element into a temporary scalar list before the
+        # Any branch keeps the original array — O(N) work for an
+        # identity result. The array's metadata (datatype, element
+        # count) is validated where it is produced (the codecs),
+        # not here; every other root type takes the
+        # original validation unchanged through the handler.
+        from numpy import ndarray
+
+        if isinstance(value, ndarray):
+            return value
+        return handler(value)
+
+    from pydantic import model_serializer  # type: ignore[misc]
+
+    @classmethod
+    def _native_render_eligible(cls, root) -> bool:
+        """Whether the internal render returns the ndarray buffer
+        (True) or falls to the list path (False): the dtype allowlist
+        orjson renders natively, with masked arrays excluded (their
+        masked entries are None on the wire). Shared by the
+        serializer and the serving path so a non-eligible root is
+        materialised as a list exactly ONCE (the JSON-mode dump),
+        never twice."""
+        from numpy import ma, ndarray
+
+        if not isinstance(root, ndarray) or isinstance(root, ma.MaskedArray):
+            return False
+        return root.dtype.name in (
+            "float32",
+            "float64",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "bool",
+        )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler, info):
+        # Contract: python-mode ndarray returns are views of the
+        # response-owned buffer (already detached from the model's
+        # output at encode time — the zero-copy render path). The
+        # dump is the caller's to mutate until serialization begins;
+        # the serving path is read-only after the dump (dump ->
+        # orjson). Unlike the batcher's split views, these are NOT
+        # made read-only: application code may legitimately
+        # post-process its own dump before serializing.
+        # Ndarray roots take one of two paths:
+        #
+        # JSON mode (model_dump_json / model_dump(mode="json")) keeps
+        # today's exact behaviour: flat element list, NaN -> None.
+        #
+        # Python mode (model_dump) KEEPS the array so orjson's
+        # OPT_SERIALIZE_NUMPY renders it straight from the buffer,
+        # byte-identical to the tolist path. float32 widens to
+        # float64 first: orjson would
+        # otherwise emit the shortest float32 repr, a wire-format
+        # change. Dtypes orjson cannot render natively (complex,
+        # float16, object, datetime) keep the list path.
+        from numpy import isnan, ma, ndarray
+
+        data = self.root
+        if isinstance(data, ndarray):
+            flat = data.reshape(-1)
+            # Index filters (include/exclude) take the list path:
+            # the native branch returns before pydantic's handler can
+            # apply them, so model_dump(exclude={1}) would return
+            # unfiltered values. Masked arrays keep the list path in BOTH modes: masked
+            # entries are None on the wire (tolist), and the native
+            # buffer path would render fill values. Falls through to
+            # the shared list logic (NaN -> None included).
+            if (
+                not info.mode_is_json()
+                and not isinstance(data, ma.MaskedArray)
+                and info.include is None
+                and info.exclude is None
+                and isinstance(info.context, dict)
+                and info.context.get("_mlserver_internal_render")
+            ):
+                # The ndarray fast path is INTERNAL-ONLY: the orjson
+                # serving paths (the REST endpoint and the worker
+                # renderer) pass the _mlserver_internal_render
+                # context flag and receive the zero-copy buffer for
+                # OPT_SERIALIZE_NUMPY. SSE renders the public list
+                # form (ServerSentEvent encodes a flagless
+                # model_dump) — it does not take this path today.
+                # Public dumps (model_dump() without the flag) always
+                # take the list path — JSON clients (json.dumps,
+                # requests.post(json=...)) cannot serialize an
+                # ndarray, matching the pre-change list dump.
+                # orjson's native numpy rendering accepts only the
+                # BASE ndarray class: a subclass root (custom array
+                # types from model code, which the tolist boundary
+                # served as plain lists) would fall through to the
+                # bytes-only default handler and fail the response.
+                # Strip the subclass with a zero-copy base-class
+                # view; plain arrays pay one pointer comparison.
+                if type(flat) is not ndarray:
+                    flat = flat.view(ndarray)
+                if not flat.dtype.isnative:
+                    # orjson raises on non-native endianness, and the
+                    # SSE path has no fallback — normalize to the
+                    # platform order (the list path's tolist handled
+                    # big-endian roots).
+                    flat = flat.astype(flat.dtype.newbyteorder("="))
+                if not flat.flags.c_contiguous:
+                    # orjson's native rendering requires a contiguous C
+                    # array; a strided view (e.g. probs[:, 1]) would
+                    # fall through to the default handler, which
+                    # rejects ndarrays.
+                    from numpy import ascontiguousarray
+
+                    flat = ascontiguousarray(flat)
+                if not flat.flags.aligned:
+                    # orjson builds an f64 slice from the data pointer
+                    # without an alignment check — a C-contiguous,
+                    # native-endian buffer at a byte offset (e.g. a
+                    # view into a larger uint8 buffer) violates the
+                    # slice contract and can terminate the serving
+                    # process. require() copies to an aligned buffer;
+                    # aligned arrays pass through unchanged.
+                    from numpy import require
+
+                    flat = require(flat, requirements=["C", "A"])
+                if flat.dtype.name == "bool" and (flat.view("uint8") > 1).any():
+                    # Noncanonical BOOL storage (a uint8 buffer viewed
+                    # as bool can carry 2 where the wire requires 1):
+                    # orjson renders true only for storage byte 1, so
+                    # a noncanonical byte would flip the value on the
+                    # wire. Normalize every nonzero byte to true —
+                    # matching the tolist path — only when a
+                    # noncanonical byte exists (the check is one pass,
+                    # canonical arrays keep the zero-copy buffer).
+                    flat = flat != 0
+                if flat.dtype.name == "float32":
+                    # Deferred import: reads the CURRENT flag value on
+                    # every call (set at bootstrap from Settings).
+                    from ..codecs.json import json_compact_floats_enabled
+
+                    if json_compact_floats_enabled():
+                        # Opt-in (rest_json_compact_floats): orjson
+                        # writes the shortest float32 round-trip repr —
+                        # ~50% smaller responses, same float32 values,
+                        # DIFFERENT text than the default widened form.
+                        return self._native_render_root(flat, info)
+                    # The byte-preserving bridge (default): float32 ->
+                    # float64 renders exactly what the tolist path
+                    # renders.
+                    return self._native_render_root(flat.astype("float64"), info)
+                if flat.dtype.name in (
+                    "float64",
+                    "int8",
+                    "int16",
+                    "int32",
+                    "int64",
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64",
+                    "bool",
+                ):
+                    return self._native_render_root(flat, info)
+                # Non-native dtypes fall through to the list path.
+            as_list = flat.tolist()
+            if flat.dtype.kind in "fc" and isnan(flat).any():
+                from math import isnan as _isnan
+
+                # Complex NaN: numpy's isnan is True for complex(nan, 0),
+                # but math.isnan raises TypeError on complex values —
+                # check the real and imaginary parts separately.
+                # Masked entries are already None from tolist(): keep
+                # them. Nested lists (an ndarray subclass keeping its
+                # rows through reshape, e.g. np.matrix) recurse to the
+                # scalar leaves — math.isnan on a row would raise.
+                # Non-numeric leaves (strings in object arrays) pass
+                # through unchanged.
+                def _replace_nan(v):
+                    if isinstance(v, list):
+                        return [_replace_nan(x) for x in v]
+                    if v is None:
+                        return v
+                    if isinstance(v, complex):
+                        return v if not (_isnan(v.real) or _isnan(v.imag)) else None
+                    try:
+                        return v if not _isnan(v) else None
+                    except TypeError:
+                        return v
+
+                as_list = _replace_nan(as_list)
+            # Route the converted list back through the handler so the
+            # caller's include/exclude filters apply: returning the raw
+            # list bypasses them, and the list-rooted instance simply
+            # takes the plain handler path below (no recursion).
+            return handler(type(self)(root=as_list))
+
+        return handler(self)
+
 
 class RequestOutput(BaseModel):
     name: str

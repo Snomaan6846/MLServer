@@ -1,5 +1,7 @@
 import asyncio
 import os
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import random
 import string
 from pathlib import Path
@@ -21,10 +23,12 @@ from collections.abc import AsyncIterator
 
 from mlserver import MLModel
 from mlserver.types import (
+    Datatype,
     InferenceRequest,
     InferenceResponse,
     ResponseOutput,
     Parameters,
+    TensorData,
 )
 from mlserver.codecs import NumpyCodec, decode_args, StringCodec
 from mlserver.handlers.custom import custom_handler
@@ -207,5 +211,118 @@ class EchoModel(MLModel):
                     parameters=input.parameters,
                 )
                 for input in payload.inputs
+            ],
+        )
+
+
+class DatetimeEchoModel(EchoModel):
+    """Echoes the input with datetime objects in the BYTES output
+    data: pins the wire_json_scalars conversion of tensor DATA in the
+    pre-encoded REST path (a UTC datetime must render with Z on
+    /infer, as the base's response-model serialization did — and keep
+    orjson's +00:00 on /infer_stream, whose ServerSentEvent encoding
+    is unchanged from the base)."""
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        response = await super().predict(payload)
+        response.outputs[0].datatype = Datatype.BYTES
+        response.outputs[0].data = TensorData(
+            root=[
+                datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+                datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=2))),
+            ]
+        )
+        return response
+
+
+class ExoticEchoModel(EchoModel):
+    """Echoes the input with the full exotic-value mix in the BYTES
+    output data (UTC datetime, offset datetime, Decimal, timedelta,
+    loose numpy scalar): pins that the frontend and the worker render
+    the SAME response byte-identically — one serializer, no
+    variations between serving paths."""
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        response = await super().predict(payload)
+        response.outputs[0].datatype = Datatype.BYTES
+        response.outputs[0].data = TensorData(
+            root=[
+                datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+                datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=2))),
+                Decimal("3.14"),
+                timedelta(seconds=2),
+                np.float32(0.1),
+            ]
+        )
+        return response
+
+
+class MetadataEchoModel(EchoModel):
+    """Echoes the input and attaches exotic-typed response metadata
+    (Decimal, timedelta): pins the JSON-mode scalar conversion of the
+    response parameters in the pre-encoded REST path."""
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        response = await super().predict(payload)
+        # Extra-allow models take non-schema fields directly: they
+        # render FLAT in the dumped parameters, matching the base's
+        # response-model serialization.
+        response.parameters = Parameters(
+            decimal=Decimal("3.14"), delta=timedelta(seconds=2)
+        )
+        response.outputs[0].parameters = Parameters(decimal=Decimal("2.72"))
+        return response
+
+
+class FP32EchoModel(MLModel):
+    """Returns a fixed float32 NDARRAY output root: pins the
+    compact-floats rendering across every serializer path (the only
+    representation the opt-in acts on)."""
+
+    async def load(self) -> bool:
+        self.ready = True
+        return True
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        arr = np.array([1.1, 2.2, 3.3], dtype=np.float32)
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="output-0",
+                    shape=[1, 3],
+                    datatype="FP32",
+                    data=arr,
+                )
+            ],
+        )
+
+
+class BatchAwareModel(MLModel):
+    """Returns one row per input row: decodes the merged batch input,
+    sums each element, and encodes one output per input. Used by the
+    batch merge-isolation test to verify valid response shape and
+    content (not just the absence of an exception)."""
+
+    async def load(self) -> bool:
+        self.ready = True
+        return True
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        import numpy as np
+        from mlserver.types import ResponseOutput
+
+        arr = np.asarray(payload.inputs[0].data.root, dtype=np.float32)
+        flat = arr.reshape(-1)
+        totals = [float(v) for v in flat]
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="output-0",
+                    shape=[len(totals), 1],
+                    datatype="FP32",
+                    data=TensorData(root=totals),
+                )
             ],
         )

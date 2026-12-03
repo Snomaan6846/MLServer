@@ -23,7 +23,7 @@ LOGICAL_BYTES_ELEMENTS = "_mlserver_logical_bytes_elements"
 LOGICAL_BYTES_SENTINEL = ("mlserver-internal", "logical-bytes-elements")
 
 
-def _set_logical_elements(request_input: InputOrOutput) -> None:
+def set_logical_elements(request_input: InputOrOutput) -> None:
     """Mark an input as carrying logical (opaque) byte elements.
 
     Used by test fixtures and any internal caller that needs to flag
@@ -136,10 +136,68 @@ def _to_ndarray(input_or_output: InputOrOutput) -> np.ndarray:
             decoded = [np.frombuffer(buffer, dtype) for buffer in data]
             return np.concatenate(decoded)
 
+    # Zero-copy fast path: an ndarray of the target dtype (from the
+    # binary REST path) is reshaped
+    # into a view — no element walk, no copy. Safety: the request
+    # is consumed once by the model (the response pipeline copies
+    # independently, see _encode_data); the batcher's
+    # restore_list_inputs() converts ndarrays back to lists before
+    # list-based merging; and cross-process dispatch (ZMQ pickle)
+    # copies anyway, so the view is only exposed in the direct
+    # single-process topology where the request is short-lived.
+    # Boundary: repeated decode() calls within one request return
+    # views of the same buffer when the backing is WRITABLE (a
+    # parser's fresh buffers), so an in-place mutation is
+    # visible to later decodes. Read-only backings (np.frombuffer
+    # over request bytes) copy per decode, like list roots —
+    # mutations never reach the immutable request bytes.
+    # Models that decode, mutate and re-decode the same input are
+    # outside the consumed-once contract.
+    if isinstance(data, np.ndarray) and data.dtype == dtype:
+        # Let NumPy validate the reshape (it resolves negative
+        # dimensions like [2, -1] by inferring them — the list path
+        # always allowed this), then translate reshape failures to a
+        # structured InferenceError.
+        try:
+            # Strip ndarray subclasses BEFORE the reshape: a subclass
+            # keeps its dimensional rules through reshape (an np.matrix
+            # with declared shape [2] reshapes to (1, 2)), while the
+            # pre-change np.array path produced the declared (2,).
+            result = np.asarray(data).reshape(input_or_output.shape)
+        except ValueError as error:
+            from ..errors import InferenceError
+
+            raise InferenceError(
+                f"tensor data size {data.size} does not match the "
+                f"declared shape {input_or_output.shape}: {error}"
+            ) from error
+        if not result.flags.writeable:
+            # A read-only backing (np.frombuffer over immutable
+            # request bytes — the binary REST and gRPC raw paths)
+            # cannot support in-place preprocessing; copy to match
+            # the writable array the list path always produced.
+            result = result.copy()
+        return result
+
+    # List and every other root: the pre-change np.array conversion,
+    # unchanged. Do not re-add a fromiter fast path: proving every
+    # element is a scalar (fromiter silently converts nested lists and
+    # truthy iterables — the BOOL wire format depends on it) requires
+    # an O(N) Python scan that costs more than the whole C-level
+    # conversion it would guard.
     return np.array(data, dtype)
 
 
-def _encode_data(data: np.ndarray, datatype: Datatype) -> list:
+# The ndarray-native response pipeline runs at EVERY topology: the
+# mode-aware TensorData serializer (python mode keeps the array,
+# float32 widened to float64) plus orjson's OPT_SERIALIZE_NUMPY render
+# eliminates the Python element list entirely, so there is no
+# materialisation work to relocate between processes.
+# Byte-identity with the list path is verified by the wire fixtures.
+
+
+def _encode_data(data: np.ndarray, datatype: Datatype) -> Any:
+    # Non-BYTES tensors keep their NumPy representation (flat view) to the wire.
     if datatype == Datatype.BYTES:
         if np.issubdtype(data.dtype, str):
             # Handle special case of a string Numpy array, where the diff elems
@@ -154,17 +212,46 @@ def _encode_data(data: np.ndarray, datatype: Datatype) -> list:
             # need to encapsulate it into a list so that it's compatible.
             return [data.tobytes()]
 
-    flattened_list = data.flatten().tolist()
+        # Opaque byte elements (e.g. object arrays): exact values and
+        # lengths as an element list.
+        return data.flatten().tolist()
 
-    # Replace NaN with null
-    if datatype != Datatype.BYTES:
-        # The `isnan` method doesn't work on Numpy arrays with non-numeric
-        # types
-        has_nan = np.isnan(data).any()
-        if has_nan:
-            flattened_list = list(map(convert_nan, flattened_list))
+    if isinstance(data, np.ma.MaskedArray):
+        # Masked arrays keep the legacy list representation: tolist
+        # converts masked entries to None, matching the pre-ndarray
+        # wire format. An ndarray root would carry the MaskedArray
+        # subclass through to the wire encoders, whose tobytes()
+        # substitutes the array's fill_value instead of a missing
+        # value marker. A VISIBLE NaN becomes None too — the legacy
+        # convert_nan pass applied it to every floating output
+        # (masked entries are already None from tolist and stay None).
+        as_list = data.flatten().tolist()
+        if np.issubdtype(data.dtype, np.floating) and np.isnan(data).any():
+            as_list = [None if (v is not None and v != v) else v for v in as_list]
+        return as_list
 
-    return flattened_list
+    flat = data.ravel()
+    if flat is data or flat.base is not None:
+        # ravel returned a view sharing the caller's buffer; copy to
+        # detach so post-encode mutation of the model's output (e.g. a
+        # model reusing its buffer for the next request) cannot change
+        # a response that is still in flight. This fires for every
+        # contiguous output (ravel returns a view of itself) — one
+        # memcpy per output tensor, the accepted cost of buffer safety.
+        flat = flat.copy()
+    if np.issubdtype(flat.dtype, np.floating):
+        nan_mask = np.isnan(flat)
+        if nan_mask.any():
+            # Canonicalise noncanonical NaN bit patterns (e.g. 0x7FC00001)
+            # to the canonical quiet NaN: mask-assignment with the np.nan
+            # scalar stores that constant's bits (a scalar broadcast, not
+            # an FPU arithmetic op), so every NaN payload collapses to one
+            # bit pattern and bit-exact parity checks hold. In-place is
+            # safe: flat is private here (explicit copy above, or ravel's
+            # own copy for non-contiguous inputs). Verified by
+            # TestBufferMutation.test_nan_payload_does_not_mutate_source.
+            flat[nan_mask] = np.nan
+    return flat
 
 
 def convert_nan(val):
@@ -203,7 +290,25 @@ class NumpyCodec(InputCodec):
 
     @classmethod
     def decode_output(cls, response_output: ResponseOutput) -> np.ndarray:
-        return cls.decode_input(response_output)  # type: ignore
+        """Decode an encoded output, DETACHED from the response.
+
+        The request path may share the input buffer (zero-copy is the
+        point for incoming data — the request is consumed once), but
+        a decoded OUTPUT is a caller-owned value: the pre-change
+        list path allocated a fresh array from the stored list, so
+        assigning to a decoded output never reached the response.
+        The ndarray fast path's writable view broke that boundary —
+        copy here, keep the zero-copy path for decode_input.
+        """
+        decoded = cls.decode_input(response_output)  # type: ignore
+        root = getattr(response_output.data, "root", None)
+        if isinstance(decoded, np.ndarray) and isinstance(root, np.ndarray):
+            if np.shares_memory(decoded, root):
+                # The fast path returned a view of the response's own
+                # buffer: copy so mutations of the decoded value
+                # cannot reach the stored response.
+                return decoded.copy()
+        return decoded
 
     @classmethod
     def encode_input(cls, name: str, payload: np.ndarray, **kwargs) -> RequestInput:
@@ -221,8 +326,19 @@ class NumpyCodec(InputCodec):
     def decode_input(cls, request_input: RequestInput) -> np.ndarray:
         model_data = _to_ndarray(request_input)
 
-        # TODO: Check if reshape not valid
-        return model_data.reshape(request_input.shape)
+        try:
+            return model_data.reshape(request_input.shape)
+        except ValueError as error:
+            # A shape mismatch after dtype conversion (e.g. a float64
+            # root with FP32 declaration): translate to the same
+            # structured InferenceError the matching-dtype fast path
+            # raises, not a bare ValueError (a 500).
+            from ..errors import InferenceError
+
+            raise InferenceError(
+                f"tensor data size {model_data.size} does not match "
+                f"the declared shape {request_input.shape}: {error}"
+            ) from error
 
 
 @register_request_codec

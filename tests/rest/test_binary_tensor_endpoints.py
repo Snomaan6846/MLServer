@@ -213,6 +213,44 @@ class TestOutputNegotiation:
         assert outputs["b"]["data"] == [2.0]
         assert len(payload_bytes) == 4  # only the binary output's bytes
 
+    async def test_unrepresentable_narrowing_is_structured_500(
+        self, data_plane, model_repository_handlers, sum_model
+    ):
+        """A model output whose values cannot be represented under the
+        declared datatype fails the negotiated binary response loudly:
+        a structured 500, never a mistyped inline-JSON 200 (a binary
+        client would read floats under an INT32 declaration)."""
+
+        async def predict(payload):
+            return InferenceResponse(
+                model_name="sum-model",
+                outputs=[
+                    ResponseOutput(
+                        name="a",
+                        datatype="INT32",
+                        shape=[2],
+                        data=TensorData(root=np.array([1.5, 2.5], dtype=np.float64)),
+                    )
+                ],
+            )
+
+        lookup = AsyncMock(return_value=sum_model)
+        with patch.object(sum_model, "predict", AsyncMock(side_effect=predict)):
+            with patch.object(data_plane._model_registry, "get_model", lookup):
+                data_plane._settings.rest_worker_json = False
+                data_plane._settings.rest_binary_tensor = True
+                app = create_app(
+                    data_plane._settings, data_plane, model_repository_handlers
+                )
+                payload = _json_payload(
+                    outputs=[{"name": "a", "parameters": {"binary_data": True}}]
+                )
+                async with AsyncClient(app=app, base_url="http://test") as client:
+                    response = await _post_json(client, payload)
+
+        assert response.status_code == 500
+        assert "outside the destination range" in response.json()["detail"]
+
     async def test_all_json_explicit_outputs_return_plain_json(self, binary_app):
         """Explicitly all-JSON outputs must not produce an empty framed response."""
         payload = _json_payload(
@@ -548,8 +586,11 @@ class TestBatchingCompatibility:
         )
 
         model = Mock(spec=sum_model)
+        # A batcher actually installs under this configuration
+        # (max_batch_size > 1 AND max_batch_time > 0 — load_batching's
+        # condition, which the restore gate matches exactly).
         model.settings.max_batch_size = 2
-        model.settings.max_batch_time = 0
+        model.settings.max_batch_time = 0.1
 
         data_plane._settings.grpc_raw_input_buffers = False
         data_plane._prepare_payload(payload, model)
@@ -585,3 +626,292 @@ class TestBatchingCompatibility:
 
         restored = getattr(payload.inputs[0].data, "root", payload.inputs[0].data)
         assert isinstance(restored, np.ndarray)
+
+
+def test_inline_json_data_compact_mode_excludes_masked_and_strided():
+    """The compact inline FP32 path must keep masked arrays on the
+    list rendering (the native renderer accepts only the base ndarray
+    class, and tolist preserves masked entries as null) and must
+    normalize strided buffers to contiguous before the native
+    rendering (orjson rejects non-contiguous arrays)."""
+    import numpy as np
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import _inline_json_data
+
+    masked = np.ma.masked_array(
+        [1.0, 2.0, 3.0], mask=[False, True, False], dtype=np.float32
+    )
+    strided = np.arange(6, dtype=np.float32)[::2]
+
+    # Save the incoming flag: force-disabling on cleanup would flip
+    # the setting for every later test when it was already enabled.
+    incoming_compact = json_compact_floats_enabled()
+    set_json_compact_floats(True)  # normally set at MLServer bootstrap
+    try:
+        # Masked: the list path — masked entries render as null
+        masked_result = _inline_json_data(masked)
+        assert masked_result == [1.0, None, 3.0], masked_result
+
+        # Strided: renders natively (normalized to contiguous)
+        strided_result = _inline_json_data(strided)
+        assert strided_result.flags.c_contiguous, strided_result.flags
+        np.testing.assert_array_equal(strided_result, [0.0, 2.0, 4.0])
+    finally:
+        set_json_compact_floats(incoming_compact)
+
+
+def test_inline_json_data_compact_mode_preserves_matrix_shape():
+    """The compact inline FP32 path must render an ndarray subclass
+    (e.g. np.matrix) with the same shape as the plain JSON path: the
+    subclass keeps its dimensional rules through reshape (a matrix
+    reshapes to (1, N)), so stripping the subclass first would
+    flatten it — a wire difference between the two paths."""
+    import numpy as np
+    import orjson
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import _inline_json_data
+    from mlserver.types import TensorData
+
+    matrix = np.matrix([[1.1, 2.2]], dtype=np.float32)
+
+    incoming_compact = json_compact_floats_enabled()
+    set_json_compact_floats(True)  # normally set at MLServer bootstrap
+    try:
+        inline = _inline_json_data(matrix)
+        # The plain JSON path's rendering: the TensorData serializer's
+        # native branch (INTERNAL render — the orjson serving path
+        # that _inline_json_data's contract mirrors). A public dump
+        # takes the list path (widened), which is a different path
+        # than the inline compact rendering.
+        serialized = TensorData(root=matrix).model_dump(
+            exclude_unset=True, context={"_mlserver_internal_render": True}
+        )
+        option = orjson.OPT_SERIALIZE_NUMPY
+        assert orjson.dumps(inline, option=option) == orjson.dumps(
+            serialized, option=option
+        ), (
+            "the compact inline rendering diverged from the plain "
+            "JSON path for an ndarray subclass root"
+        )
+    finally:
+        set_json_compact_floats(incoming_compact)
+
+
+def test_encode_output_bytes_integer_narrowing_packs_or_refuses():
+    """A wider integer array under a narrower integer declaration
+    keeps the binary chunk when every value fits (the pre-change
+    struct path packed it) and refuses only when a value would wrap —
+    the wire format must not silently change for lossless values."""
+    import numpy as np
+
+    from mlserver.rest.binary import BinaryTensorError, _encode_output_bytes
+    from mlserver.types import ResponseOutput, TensorData
+
+    fits = ResponseOutput(
+        name="o",
+        datatype="INT32",
+        shape=[1],
+        data=TensorData(root=np.array([7], dtype=np.int64)),
+    )
+    packed = _encode_output_bytes(fits)
+    assert packed == np.array([7], dtype="<i4").tobytes(), packed
+
+    wraps = ResponseOutput(
+        name="o",
+        datatype="INT32",
+        shape=[1],
+        data=TensorData(root=np.array([2**40], dtype=np.int64)),
+    )
+    # An unprovable narrowing raises (surfaced as a structured 500 at
+    # the endpoint): silently downgrading the negotiated binary output
+    # to inline JSON would emit values that do not match the declared
+    # datatype — protocol-invalid for binary clients.
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(wraps)
+
+    # Cross-kind narrowing (float to integer) can never be proven
+    # lossless — the same structured refusal, not a mistyped fallback
+    cross_kind = ResponseOutput(
+        name="o",
+        datatype="INT32",
+        shape=[2],
+        data=TensorData(root=np.array([1.5, 2.5], dtype=np.float64)),
+    )
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(cross_kind)
+
+    # A LIST root keeps the pre-change np.asarray semantics (the
+    # truncating conversion the list path always performed) — only
+    # ndarray roots carry the checked refusal.
+    list_root = ResponseOutput(
+        name="o",
+        datatype="INT32",
+        shape=[2],
+        data=TensorData(root=[1.5, 2.5]),
+    )
+    assert _encode_output_bytes(list_root) == np.array([1, 2], dtype="<i4").tobytes()
+
+    empty = ResponseOutput(
+        name="o",
+        datatype="INT32",
+        shape=[0],
+        data=TensorData(root=np.array([], dtype=np.int64)),
+    )
+    assert _encode_output_bytes(empty) == b""
+
+    # BOOL declarations key on the DATATYPE STRING (the storage dtype
+    # is int8, indistinguishable from INT8 by dtype): only exact 0/1
+    # values pack — a nonzero byte other than 1 is not a valid V2
+    # BOOL wire value (gRPC raw canonicalises; the binary path
+    # refuses).
+    bool_fits = ResponseOutput(
+        name="o",
+        datatype="BOOL",
+        shape=[2],
+        data=TensorData(root=np.array([0, 1], dtype=np.int64)),
+    )
+    assert _encode_output_bytes(bool_fits) == bytes([0, 1])
+
+    bool_noncanonical = ResponseOutput(
+        name="o",
+        datatype="BOOL",
+        shape=[2],
+        data=TensorData(root=np.array([0, 2], dtype=np.int64)),
+    )
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(bool_noncanonical)
+
+
+def test_encode_output_bytes_lossless_float_narrowing():
+    """A wider FLOAT array under a narrower float declaration keeps
+    the binary chunk — the declared datatype's representation IS the
+    contract (the pre-change struct path performed the same cast,
+    and the list-backed path's np.asarray does too). Only cross-kind
+    narrowing (float to integer) and integer overflow refuse."""
+    import numpy as np
+
+    from mlserver.rest.binary import _encode_output_bytes
+    from mlserver.types import ResponseOutput, TensorData
+
+    fits = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([0.5], dtype=np.float64)),
+    )
+    packed = _encode_output_bytes(fits)
+    assert packed == np.array([0.5], dtype="<f4").tobytes(), packed
+
+    # A lossy float also packs: the FP32 rounding is the declared
+    # datatype's contract, not data corruption
+    lossy = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([1 + 2**-30], dtype=np.float64)),
+    )
+    packed_lossy = _encode_output_bytes(lossy)
+    assert packed_lossy is not None, (
+        "same-kind float narrowing must keep the binary chunk — "
+        "the pre-change and the list-backed path both performed "
+        "the cast"
+    )
+    assert (
+        packed_lossy == np.array([1 + 2**-30], dtype="<f4").tobytes()
+    ), "the packed value is the FP32 rounding"
+
+    nan_value = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([np.nan], dtype=np.float64)),
+    )
+    # NaN round-trips as NaN — the pre-change struct path packed it
+    assert _encode_output_bytes(nan_value) == np.array([np.nan], dtype="<f4").tobytes()
+
+
+def test_encode_output_bytes_numeric_object_array_packs_or_refuses():
+    """A custom runtime can build values into an object-dtype array:
+    numeric elements validate by VALUE and pack exactly as the
+    pre-change astype path did; non-numeric and unrepresentable
+    values keep the structured refusal."""
+    import numpy as np
+
+    from mlserver.rest.binary import BinaryTensorError, _encode_output_bytes
+    from mlserver.types import ResponseOutput, TensorData
+
+    def out(datatype, root):
+        return ResponseOutput(
+            name="o", datatype=datatype, shape=[1], data=TensorData(root=root)
+        )
+
+    # numeric object elements: packed (master parity)
+    assert _encode_output_bytes(out("INT8", np.array([7], dtype=object))) == b"\x07"
+    assert _encode_output_bytes(out("FP32", np.array([1.5], dtype=object))) == (
+        np.array([1.5], dtype="<f4").tobytes()
+    )
+    # exact 0/1 under BOOL: packed
+    assert _encode_output_bytes(out("BOOL", np.array([1], dtype=object))) == b"\x01"
+
+    # unrepresentable: refused
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out("INT8", np.array([300], dtype=object)))
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out("INT8", np.array([1.5], dtype=object)))
+
+    # non-numeric elements: refused
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out("INT8", np.array(["x"], dtype=object)))
+
+
+def test_encode_output_bytes_object_array_rework_edge_cases():
+    """The value-based object-array validation covers the round-11
+    rework: bools pack as 0/1 under BOOL, integers beyond int64 pack
+    under FP32 (no int64 staging overflow), mixed int/float arrays
+    check integer exactness BEFORE the float promotion, and integers
+    beyond the destination float's range refuse with the structured
+    error (not an unhandled OverflowError)."""
+    import numpy as np
+
+    from mlserver.rest.binary import BinaryTensorError, _encode_output_bytes
+    from mlserver.types import ResponseOutput, TensorData
+
+    def out(datatype, root):
+        return ResponseOutput(
+            name="o",
+            datatype=datatype,
+            shape=[len(root) if hasattr(root, "__len__") else 1],
+            data=TensorData(root=root),
+        )
+
+    # F9: bool under BOOL packs (master parity)
+    assert _encode_output_bytes(out("BOOL", np.array([True], dtype=object))) == b"\x01"
+    assert _encode_output_bytes(out("BOOL", np.array([False], dtype=object))) == b"\x00"
+
+    # F10: 2^63 under FP32 packs (no int64 staging overflow)
+    packed = _encode_output_bytes(out("FP32", np.array([2**63], dtype=object)))
+    assert packed == np.array([float(2**63)], dtype="<f4").tobytes()
+
+    # F11: mixed [2^24+1, 0.5] under FP32 refuses (integer not exactly
+    # representable — the per-element check catches it before promotion)
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out("FP32", np.array([2**24 + 1, 0.5], dtype=object)))
+
+    # OverflowError guard: 10^400 under FP32 refuses with the
+    # structured error, not an unhandled OverflowError
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out("FP32", np.array([10**400], dtype=object)))
+
+    # Sanity: exactly-representable integers still pack
+    assert (
+        _encode_output_bytes(out("FP32", np.array([7, 0.5], dtype=object)))
+        == np.array([7.0, 0.5], dtype="<f4").tobytes()
+    )

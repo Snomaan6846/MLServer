@@ -2,8 +2,10 @@ import struct
 
 from functools import reduce
 from operator import mul
-from .types import Datatype, TensorData
 
+import numpy as np
+
+from .types import Datatype, TensorData
 from .codecs.string import encode_str
 from .codecs.utils import InputOrOutput
 from .codecs.lists import ListElement
@@ -13,11 +15,14 @@ _DatatypeToCtype = {
     Datatype.UINT8: "B",
     Datatype.UINT16: "H",
     Datatype.UINT32: "I",
-    Datatype.UINT64: "L",
+    # 'q'/'Q' (explicitly 8 bytes), not 'l'/'L': struct's long is
+    # 4 bytes on some platforms, which would break the pack/unpack
+    # symmetry against the declared 8-byte itemsize.
+    Datatype.UINT64: "Q",
     Datatype.INT8: "b",
     Datatype.INT16: "h",
     Datatype.INT32: "i",
-    Datatype.INT64: "l",
+    Datatype.INT64: "q",
     Datatype.FP16: "e",
     Datatype.FP32: "f",
     Datatype.FP64: "d",
@@ -83,12 +88,116 @@ def _unpack_tensor(elem: InputOrOutput, raw: bytes) -> list:
 
 
 def _pack_tensor(elem: InputOrOutput) -> bytes:
+    data = getattr(elem.data, "root", elem.data)
+    if isinstance(data, np.ndarray):
+        packed = _pack_ndarray(elem, data)
+        if packed is not None:
+            return packed
+        # Dtype does not match the declaration: fall through to the
+        # legacy checked conversion (struct semantics — numeric
+        # coercion for representable values, rejection otherwise),
+        # exactly as the list path always behaved.
+
     tensor_format = _tensor_format(elem)
     if Datatype(elem.datatype) in (Datatype.FP16, Datatype.FP32, Datatype.FP64):
         # Codecs represent NaN as None for JSON; restore it for binary transport.
         values = [float("nan") if value is None else value for value in elem.data]
         return struct.pack(tensor_format, *values)
     return struct.pack(tensor_format, *elem.data)
+
+
+_DATATYPE_DTYPES = {
+    "BOOL": np.bool_,
+    "UINT8": np.uint8,
+    "INT8": np.int8,
+    "UINT16": np.uint16,
+    "INT16": np.int16,
+    "UINT32": np.uint32,
+    "INT32": np.int32,
+    "UINT64": np.uint64,
+    "INT64": np.int64,
+    "FP16": np.float16,
+    "FP32": np.float32,
+    "FP64": np.float64,
+}
+
+
+def _pack_ndarray(elem: InputOrOutput, data: np.ndarray) -> "bytes | None":
+    """Pack an ndarray root; None when the dtype does not EXACTLY match
+    the declared datatype (the caller then uses the legacy checked
+    conversion — struct semantics: numeric coercion, rejection of
+    non-numerics).
+
+    A width check alone is insufficient: an int32 array under a
+    declared FP32 output has the same itemsize but different storage
+    semantics (struct coerces 1 -> 1.0f), an object or
+    structured dtype can match a numeric width while its bytes are
+    pointers/records, and a float array under an integer declaration
+    must reject exactly as the struct path does.
+    """
+    expected_size = _tensor_length(elem.shape)
+    if data.size != expected_size:
+        # Fail with the same error the list path raises on mismatches.
+        raise struct.error(
+            f"pack expected {expected_size} items for packing (got {data.size})"
+        )
+    expected_dtype = _DATATYPE_DTYPES.get(elem.datatype)
+    if expected_dtype is None or data.dtype != np.dtype(expected_dtype):
+        # Mismatched (or object/structured/foreign) dtype: the legacy
+        # conversion decides — never emit raw storage for a
+        # declaration it does not exactly match.
+        return None
+    if isinstance(data, np.ma.MaskedArray):
+        # Masked arrays carry a fill value in their underlying buffer:
+        # tobytes would emit it (not the NaN the FP conversion
+        # produces for masked entries). The legacy path decides.
+        return None
+    if elem.datatype == "BOOL":
+        # A bool array viewed from uint8 can carry noncanonical true
+        # bytes (e.g. 02 where the wire requires 01): normalize
+        # through astype, which maps any nonzero to 1.
+        return data.reshape(-1).astype(np.uint8).tobytes(order="C")
+    if data.dtype == np.float16:
+        # A noncanonical FP16 NaN (payload bits set where the wire
+        # carries the canonical quiet NaN): the pre-change struct
+        # conversion emitted the canonical form with the sign kept —
+        # normalize on a COPY so the packed bytes match bit-for-bit.
+        # Codec-encoded FP16 arrays are already normalised upstream;
+        # this covers direct TensorData roots. Ordinary finite
+        # arrays keep the zero-copy fast path (one vectorised pass).
+        flat = data.reshape(-1)
+        with np.errstate(invalid="ignore"):
+            nan_mask = np.isnan(flat)
+        if nan_mask.any():
+            canonical = flat.copy()
+            negative = np.signbit(canonical[nan_mask])
+            canonical[nan_mask] = np.where(
+                negative,
+                np.float16(float("-nan")),
+                np.float16(float("nan")),
+            )
+            return canonical.tobytes(order="C")
+    if data.dtype == np.float32:
+        # A signaling FP32 NaN (quiet bit clear): the pre-change
+        # struct conversion passed through a Python float (double),
+        # and the double round-trip SETS the quiet bit while
+        # preserving the payload. Match it: set bit 22 on a COPY.
+        # FP64 is same-width (Python double to C double) and
+        # preserves bits — no normalization there.
+        flat = data.reshape(-1)
+        with np.errstate(invalid="ignore"):
+            nan_mask = np.isnan(flat)
+        if nan_mask.any():
+            canonical = flat.copy()
+            bits = canonical.view(np.uint32)
+            # Set the quiet bit (bit 22) on NaN entries only
+            bits[nan_mask] |= np.uint32(0x00400000)
+            return canonical.tobytes(order="C")
+    # Exact match: the dtype equality above guarantees native byte
+    # order (np.dtype(float32) never equals its big-endian peer), so
+    # tobytes emits the wire bytes directly — the pre-change struct
+    # format was native-order too. NaN normalised upstream.
+    return data.reshape(-1).tobytes(order="C")
 
 
 def unpack(elem: InputOrOutput, raw: bytes) -> list:
@@ -99,8 +208,13 @@ def unpack(elem: InputOrOutput, raw: bytes) -> list:
 
 
 def pack(elem: InputOrOutput) -> bytes:
+    # Unwrap the TensorData root on both paths, the same way
+    # _pack_tensor does: the BYTES branch iterates the raw elements
+    # (list, object-dtype or bytes-dtype ndarray roots) directly
+    # instead of relying on the wrapper's __iter__.
+    data = getattr(elem.data, "root", elem.data)
     if elem.datatype == "BYTES":
-        return _pack_bytes(elem.data)  # type: ignore
+        return _pack_bytes(data)  # type: ignore
 
     return _pack_tensor(elem)
 

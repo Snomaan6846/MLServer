@@ -443,28 +443,193 @@ def _bytes_wire_elements(output: Any, data: Any) -> list[Any] | None:
     return None
 
 
+def _values_fit(data: np.ndarray, dtype: np.dtype, datatype: str) -> bool:
+    """Whether every value survives the cast to the DECLARED datatype
+    exactly — for the quadrant this engine checks: an ndarray root
+    whose itemsize is wider than the declaration's.
+
+    Scoped rule (the pre-change path silently truncated, wrapped or
+    booleanised in every quadrant; this engine refuses where it can
+    PROVE corruption):
+
+    - ndarray roots, itemsize-narrowing, integer destination: values
+      must be in range (or exactly integral, for float sources) —
+      otherwise a structured error at the endpoint.
+    - ndarray roots, itemsize-narrowing, float destination: same-kind
+      float narrowing always packs (the declared datatype's
+      representation IS the contract — an FP64 value under FP32 packs
+      as its FP32 rounding, exactly as the pre-change path packed it);
+      integer sources pack only when exactly representable.
+    - ndarray roots, BOOL destination: only exact 0/1 values pack —
+      the wire byte must be 0 or 1 (gRPC raw canonicalises nonzeros;
+      this path refuses them instead). Applies to sources WIDER than
+      BOOL's 1-byte storage; sources at or below it (e.g. a uint8
+      mask) keep the pre-change converting astype and can ship
+      noncanonical bytes.
+
+    Deliberately UNCHECKED (the pre-change converting astype is
+    kept verbatim): same-itemsize cross-kind conversions (a float32
+    1.5 under an INT32 declaration packs as 1) and non-ndarray (list)
+    roots — np.asarray's truncating conversion. The outcome therefore
+    depends on the root's representation; the plain-JSON path and
+    clients negotiating inline JSON see the lossless values either
+    way.
+    """
+    if data.size == 0:
+        return True
+    if data.dtype == object:
+        # A custom runtime can build values programmatically into an
+        # object-dtype array: astype packs numeric elements exactly as
+        # the pre-change path did, so validate the VALUES directly
+        # against the destination rules — no intermediate typed-array
+        # staging (int64 staging overflows for values beyond int64
+        # that fit the destination; float64 staging rounds integers
+        # before the exactness check can see them; bools are valid
+        # numeric elements). Non-numeric elements keep the refusal.
+        flat = data.reshape(-1).tolist()
+        flat = [v.item() if isinstance(v, np.generic) else v for v in flat]
+        if not all(isinstance(v, (int, float, bool)) for v in flat):
+            return False
+        if datatype == "BOOL":
+            # Bools are exact 0/1; integers must be exactly 0 or 1
+            return all(
+                (v is True or v is False or v == 0 or v == 1)
+                and not isinstance(v, float)
+                for v in flat
+            )
+        if np.issubdtype(dtype, np.integer):
+            info = np.iinfo(dtype)
+            return all(
+                isinstance(v, (int, bool)) and info.min <= int(v) <= info.max
+                for v in flat
+            )
+        if np.issubdtype(dtype, np.floating):
+            # Each value must survive the cast to the destination
+            # float and back exactly: integers up to the mantissa
+            # width, floats that round-trip. Check element-by-element
+            # — a mixed int/float promotion would round large
+            # integers before this check could see them.
+            for v in flat:
+                if isinstance(v, bool):
+                    continue  # 0/1 always exactly representable
+                if isinstance(v, int):
+                    # An integer is exactly representable in the
+                    # destination iff the round-trip preserves it
+                    # An int beyond the destination float's range
+                    # (e.g. 10**400 under FP32) raises OverflowError
+                    # on the cast — refuse rather than let it escape
+                    # as an unhandled 500 (the round-10 guard, restored).
+                    try:
+                        if np.float64(np.dtype(dtype).type(v)) != v:
+                            return False
+                    except (OverflowError, ValueError):
+                        return False
+                elif isinstance(v, float):
+                    # Same-kind float: always packs (the declared
+                    # datatype's representation IS the contract)
+                    continue
+            return True
+        return False
+    if datatype == "BOOL":
+        # DATATYPE_MAP stores BOOL as int8 storage, so a dtype check
+        # cannot distinguish it from INT8: key on the declared
+        # datatype. astype(int8) preserves any nonzero byte where the
+        # V2 wire requires exactly 0 or 1 — only exact 0/1 values
+        # survive.
+        if not (
+            np.issubdtype(data.dtype, np.integer)
+            or np.issubdtype(data.dtype, np.floating)
+        ):
+            return False
+        return bool(np.all((data == 0) | (data == 1)))
+    if not (
+        np.issubdtype(data.dtype, np.integer) or np.issubdtype(data.dtype, np.floating)
+    ):
+        return False
+    if np.issubdtype(dtype, np.floating) and np.issubdtype(data.dtype, np.floating):
+        # Same-kind float narrowing is the declared datatype's
+        # contract (the pre-change path packed the cast; an FP64 value
+        # under FP32 packs as its FP32 rounding).
+        return True
+    if np.issubdtype(dtype, np.integer) and np.issubdtype(data.dtype, np.integer):
+        # Integer to integer: the range check is two C-level
+        # reductions and exactly as strict as a cast round-trip (an
+        # out-of-range value wraps and would not survive it) — the
+        # common narrowing case must not pay the round-trip's casts
+        # and allocations on the hot path.
+        info = np.iinfo(dtype)
+        return bool(data.min() >= info.min and data.max() <= info.max)
+    # Cross-kind with exactness requirements — float sources under
+    # integer declarations (exact integrality and range) and integer
+    # sources under float declarations (exact representability) — are
+    # proven by the cast round-trip: a value that truncates or rounds
+    # does not survive it.
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            return bool(np.all(data.astype(dtype).astype(data.dtype) == data))
+    except (ValueError, OverflowError):
+        return False
+
+
 def _encode_output_bytes(output: Any) -> bytes | None:
     """Encode one output's tensor bytes, or None when unframable.
 
     Unframable outputs (unknown datatypes, unsupported BYTES elements,
     shape/data mismatches, oversized elements) fall back to inline JSON
     in the header, which is protocol-legal — matching the plain-JSON
-    path's tolerance of the same conditions.
+    path's tolerance of the same conditions. An UNPROVABLE NARROWING
+    (an ndarray whose values cannot be represented under the declared
+    datatype) raises instead: the inline fallback would emit those
+    values under a datatype they do not match — protocol-invalid for
+    binary clients reading typed chunks.
     """
     data = getattr(output.data, "root", output.data)
     datatype = str(output.datatype or "")
+    # Narrowing refusal sits OUTSIDE the local handler below: an
+    # ndarray whose values cannot be represented under the declared
+    # datatype must fail the response loudly (a structured error at
+    # the endpoint), never silently downgrade a negotiated binary
+    # output to inline JSON whose values no longer match the declared
+    # datatype. The pre-change astype path silently truncated here;
+    # the gRPC raw path (struct.pack) rejects — this follows the gRPC
+    # discipline.
+    dtype = DATATYPE_MAP.get(datatype)
+    if (
+        dtype is not None
+        and isinstance(data, np.ndarray)
+        and data.dtype != dtype
+        and data.dtype.itemsize > dtype.itemsize
+        and not _values_fit(data, dtype, datatype)
+    ):
+        # The value-exactness rule, including the quadrants that
+        # deliberately keep the converting astype, is documented on
+        # _values_fit.
+        raise BinaryTensorError(
+            f"binary output declared {datatype} "
+            f"({dtype.itemsize} bytes) but the array dtype is "
+            f"{data.dtype} ({data.dtype.itemsize} bytes) with "
+            f"values outside the destination range"
+        )
     try:
         if datatype == _BYTES_DATATYPE:
             elements = _bytes_wire_elements(output, data)
             if elements is None:
                 return None
             return _pack_bytes_elements(elements)
-        dtype = DATATYPE_MAP.get(datatype)
         if dtype is None:
             return None
         if not isinstance(data, np.ndarray):
             data = np.asarray(data, dtype=dtype)
         elif data.dtype != dtype:
+            # Same-width or widening conversion to the declared
+            # datatype, or a value-checked lossless integer narrowing.
+            # Same-width cross-kind conversions follow numpy's astype
+            # semantics and CAN alter values (float 1.5 under an INT32
+            # declaration packs as 1; int32 under FP32 rounds above
+            # 2^24; uint32 under INT32 wraps at 2^31) — a documented
+            # divergence from the plain-JSON path, matching the base
+            # REST behavior this path historically kept while the
+            # gRPC raw path stayed struct-checked.
             data = data.astype(dtype)
         # NOTE: no reshape — tobytes(order="C") on a flat contiguous
         # array does not depend on .shape, and a declared-shape/data
@@ -514,8 +679,53 @@ def _inline_json_data(data: Any) -> Any:
     same element loop — orjson cannot serialize raw bytes, so an
     undecoded element would turn a protocol-legal JSON fallback into a
     500.
+
+    FP32 arrays honour the rest_json_compact_floats opt-in: with the
+    flag on, the flat array is returned for orjson's native ndarray
+    rendering (shortest round-trip text) so the fallback renders
+    byte-identically to the plain-JSON path — the fallback's contract
+    is "what the JSON path would have returned". Default (flag off):
+    tolist's widened Python floats, unchanged.
     """
     if isinstance(data, np.ndarray):
+        if data.dtype.name == "float32":
+            # Deferred import: reads the CURRENT flag value (set at
+            # bootstrap from Settings in every process).
+            from ..codecs.json import json_compact_floats_enabled
+
+            if json_compact_floats_enabled() and not isinstance(
+                data, np.ma.MaskedArray
+            ):
+                # Masked arrays keep the list path: the native renderer
+                # accepts only the base ndarray class, and tolist
+                # preserves masked entries as null.
+                # Reshape BEFORE stripping the subclass: ndarray
+                # subclasses keep their dimensional rules through
+                # reshape (an np.matrix reshapes to (1, N)), matching
+                # the plain JSON path's nested rendering. Stripping
+                # first would flatten the matrix — a wire difference
+                # between the two paths. asarray then converts to a
+                # base array (zero-copy for base arrays) — orjson
+                # rejects subclasses.
+                flat = np.asarray(data.reshape(-1))
+                if not flat.dtype.isnative:
+                    # orjson raises on non-native endianness
+                    flat = flat.astype(flat.dtype.newbyteorder("="))
+                if not flat.flags.c_contiguous:
+                    from numpy import ascontiguousarray
+
+                    flat = ascontiguousarray(flat)
+                if not flat.flags.aligned:
+                    # orjson builds its FP32 slice with from_raw_parts
+                    # on a *const f32 pointer, which requires an
+                    # aligned address — the same guard the plain JSON
+                    # path applies. An unaligned view (a byte offset
+                    # into a larger buffer) would be an undefined-
+                    # behavior read on strict-alignment platforms.
+                    from numpy import require
+
+                    flat = require(flat, requirements=["C", "A"])
+                return flat
         data = data.reshape(-1).tolist()
     if isinstance(data, (list, tuple)):
         return [_inline_json_element(elem) for elem in data]
@@ -578,5 +788,9 @@ def encode_binary_response(
                 out_header["parameters"] = params
         header["outputs"].append(out_header)
 
-    header_bytes = orjson.dumps(header)
+    # OPT_SERIALIZE_NUMPY: renders the compact-floats FP32 arrays
+    # natively (the fallback's contract: byte-identical to the
+    # plain-JSON path). Lists/strings/numbers render identically with
+    # or without the option — every other header value is unaffected.
+    header_bytes = orjson.dumps(header, option=orjson.OPT_SERIALIZE_NUMPY)
     return b"".join([header_bytes, *chunks]), len(header_bytes)

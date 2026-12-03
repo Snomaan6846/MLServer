@@ -365,9 +365,19 @@ class BinaryTensorEndpoints:
         }
 
         if wants_binary:
-            body, header_length = encode_binary_response(
-                inference_response, default_binary, per_output
-            )
+            try:
+                body, header_length = encode_binary_response(
+                    inference_response, default_binary, per_output
+                )
+            except BinaryTensorError as error:
+                # A model output that cannot be represented under its
+                # declared datatype is a model error, not a client
+                # error: surface it as a structured 500 instead of
+                # silently downgrading the negotiated binary output
+                # to inline JSON whose values no longer match the
+                # declared datatype (protocol-invalid for binary
+                # clients reading typed chunks).
+                raise HTTPException(status_code=500, detail=error.detail)
             response_headers["Inference-Header-Content-Length"] = str(header_length)
             return FastAPIResponse(
                 content=body,

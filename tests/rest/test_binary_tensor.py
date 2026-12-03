@@ -831,8 +831,15 @@ class TestBytesFraming:
         # "str" selector would route the whole merged batch through the
         # string codec and mis-decode the other requests' normalized
         # bytes elements (a cross-request, order-dependent failure).
+        # It carries the NumPy codec's selector instead — the codec
+        # that consumes the logical-elements contract — so
+        # MLModel.decode returns the decoded array even when the
+        # model's metadata declares no input content type.
         merged_params = merged.inputs[0].parameters
-        assert merged_params is None or merged_params.content_type is None
+        assert (
+            merged_params is not None
+            and merged_params.content_type == NumpyCodec.ContentType
+        ), f"merged content_type must be the NumPy codec's: {merged_params}"
         decoded = NumpyCodec.decode_input(merged.inputs[0]).reshape(-1).tolist()
 
         assert decoded == expected_a + expected_b

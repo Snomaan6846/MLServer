@@ -36,6 +36,42 @@ class InvalidBatchingMethod(MLServerError):
         super().__init__(msg)
 
 
+# Warning throttle: a flood of malformed batches (or non-convertible
+# tensors) must not log per occurrence — one warning per window, with
+# the suppressed count carried into the next one. Tests fire the
+# first occurrence, which always logs.
+_WARN_WINDOW_SECONDS = 60.0
+_merge_warn_ts: float | None = None
+_merge_warn_suppressed = 0
+
+
+def _warn_batch_merge_failed(err: BaseException, count: int, ids: str) -> None:
+    """Log a failed batch merge at most once per window."""
+    global _merge_warn_ts, _merge_warn_suppressed
+    import time
+
+    now = time.monotonic()
+    if _merge_warn_ts is not None and now - _merge_warn_ts < _WARN_WINDOW_SECONDS:
+        _merge_warn_suppressed += 1
+        return
+    suppressed = _merge_warn_suppressed
+    _merge_warn_suppressed = 0
+    _merge_warn_ts = now
+    # Type name only: the exception message carries the offending
+    # payload's value (e.g. a failed dtype conversion quotes the
+    # input), which must not land in logs. The internal IDs are
+    # server-generated.
+    suffix = f" (+{suppressed} suppressed)" if suppressed else ""
+    logger.warning(
+        "Batch merge failed (%s); retrying the %d "
+        "requests in this batch (%s) individually%s",
+        type(err).__name__,
+        count,
+        ids,
+        suffix,
+    )
+
+
 class AdaptiveBatcher:
     def __init__(self, model: MLModel):
         self._model = model
@@ -211,7 +247,39 @@ class AdaptiveBatcher:
                 pass
 
             if to_batch:
-                yield BatchedRequests(to_batch)
+                # A merge failure (e.g. a malformed entry mixed with an
+                # ndarray-backed one raises in the declared-dtype
+                # conversion) must not fail VALID requests co-batched
+                # with the malformed one (a client must not fail
+                # another client's requests — CWE-400), and must not
+                # propagate (that would kill the batching task and
+                # _clear_queue would fail every pending future,
+                # including requests queued after from other clients).
+                # Retry each request as its own batch: only a request
+                # whose OWN input cannot be served then fails.
+                try:
+                    batched = BatchedRequests(to_batch)
+                except Exception as err:
+                    _warn_batch_merge_failed(
+                        err, len(to_batch), ", ".join(to_batch.keys())
+                    )
+                    if len(to_batch) == 1:
+                        # A singleton that cannot even merge alone is
+                        # malformed input: fail only this request.
+                        self._fail_future(next(iter(to_batch)), err)
+                        continue
+                    retry_batches = []
+                    for internal_id in list(to_batch):
+                        try:
+                            retry_batches.append(
+                                BatchedRequests({internal_id: to_batch[internal_id]})
+                            )
+                        except Exception as singleton_err:
+                            self._fail_future(internal_id, singleton_err)
+                    for retry_batch in retry_batches:
+                        yield retry_batch
+                    continue
+                yield batched
 
     async def _get_request(self, timeout: float) -> tuple[str, InferenceRequest]:
         if not self._requests.empty():
@@ -219,6 +287,12 @@ class AdaptiveBatcher:
 
         read_op = self._requests.get()
         return await wait_for(read_op, timeout=timeout)
+
+    def _fail_future(self, internal_id: str, error: Exception) -> None:
+        """Fail a request's future, only if it is still pending."""
+        future = self._async_responses.get(internal_id)
+        if future is not None and not future.done():
+            future.set_exception(error)
 
 
 def adaptive_batching(f: Callable[[InferenceRequest], Awaitable[InferenceResponse]]):

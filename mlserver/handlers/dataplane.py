@@ -234,8 +234,18 @@ class DataPlane:
     def _prepare_payload(
         self, payload: InferenceRequest, model: MLModel
     ) -> InferenceRequest:
-        if (model.settings.max_batch_size or model.settings.max_batch_time) and (
-            self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+        # Match load_batching's install condition exactly (max_batch_size
+        # > 1 AND max_batch_time > 0): without a batcher there is
+        # nothing to restore FOR — restoring anyway would pay a full
+        # tolist() per request on the measured unbatched path (e.g.
+        # max_batch_size=8 with max_batch_time=0, which loads no
+        # batcher and only warns).
+        if (
+            model.settings.max_batch_size > 1
+            and model.settings.max_batch_time > 0
+            and (
+                self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+            )
         ):
             from ..grpc.buffers import restore_list_inputs
 
