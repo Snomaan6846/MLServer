@@ -1251,6 +1251,11 @@ async def test_compact_floats_per_app_scoping(
             sum_model, "predict", mocker.AsyncMock(side_effect=echo_1_1)
         ):
             with mocker.patch.object(data_plane._model_registry, "get_model", lookup):
+                # BOTH apps are created before any request is made: the
+                # second app's construction must not change the first
+                # app's output (the per-request middleware scopes the
+                # flag; nothing leaks at construction time).
+                apps = {}
                 for compact in (True, False):
                     settings = Settings(
                         rest_json_compact_floats=compact,
@@ -1258,8 +1263,16 @@ async def test_compact_floats_per_app_scoping(
                         rest_binary_tensor=False,
                         metrics_endpoint="",
                     )
-                    app = create_app(settings, data_plane, model_repository_handlers)
-                    async with AsyncClient(app=app, base_url="http://test") as client:
+                    apps[compact] = create_app(
+                        settings, data_plane, model_repository_handlers
+                    )
+
+                # compact app AFTER the non-compact app was built, and
+                # again after both — order-independent per-app output
+                for compact in (True, False, True):
+                    async with AsyncClient(
+                        app=apps[compact], base_url="http://test"
+                    ) as client:
                         resp = await client.post(
                             "/v2/models/sum-model/infer",
                             json=inference_request.model_dump(),

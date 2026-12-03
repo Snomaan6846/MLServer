@@ -6,24 +6,47 @@ on:
     - cron: "23 18 * * *"
   workflow_dispatch:
 
+# Least-privilege default; the drift PR needs write access and
+# overrides below.
+permissions:
+  contents: read
+
+env:
+  POETRY_VERSION: 2.5.1
+
 jobs:
   licenses:
+    if: github.repository == 'opendatahub-io/MLServer' # Do not run this on forks.
     runs-on: ubuntu-latest
-    if: github.repository == 'SeldonIO/MLServer' # Do not run this on forks.
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      # Pinned from actions/checkout v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e6e67214ff5f5447ce83dd
         with:
-          python-version: "3.11"
+          persist-credentials: false
+
+      - name: Set up Python
+        # Pinned from actions/setup-python v6.2.0
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.12'
+
       - name: Install Poetry
-        uses: snok/install-poetry@v1
+        # Pinned from snok/install-poetry v1.4.2
+        uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263
         with:
-          version: 2.5.1
+          version: ${{ env.POETRY_VERSION }}
           virtualenvs-create: false
+          # Parallel downgrades can remove metadata while another pip process scans it.
+          installer-parallel: false
+
       - name: Install Dependencies
         run: |
           poetry sync --only dev
+
       - name: Generate Licenses
         run: |
           make licenses
@@ -32,10 +55,26 @@ jobs:
             --exit-code \
             ./licenses/cpu/license_info.no_versions.csv \
             ./licenses/cuda/license_info.no_versions.csv
+
+      - name: Load reviewers from OWNERS file
+        if: ${{ failure() }}
+        id: owners_reviewers
+        run: |
+          set -euo pipefail
+          if [[ ! -f OWNERS ]]; then
+            echo "reviewers=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq yq
+          reviewers="$(yq -r '.reviewers // [] | join(",")' OWNERS)"
+          echo "reviewers=${reviewers}" >> "$GITHUB_OUTPUT"
+
       - name: Open PR with License Changes
         if: ${{ failure() }}
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@c0f553fe549906ede9cf27b5156039d195d2ece0
+        # Pinned from peter-evans/create-pull-request v8
         with:
+          token: ${{ github.token }}
           add-paths: ./licenses
           commit-message: Re-generate license info
           branch: licenses/license-change
@@ -49,4 +88,4 @@ jobs:
             subdependency.
             This automated PR will re-generate the licenses to keep them up to
             date."
-          reviewers: "SeldonIO/mlops"
+          reviewers: ${{ github.repository == 'opendatahub-io/MLServer' && steps.owners_reviewers.outputs.reviewers || '' }}

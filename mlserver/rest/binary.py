@@ -514,13 +514,18 @@ def _values_fit(data: np.ndarray, dtype: np.dtype, datatype: str) -> bool:
                     continue  # 0/1 always exactly representable
                 if isinstance(v, int):
                     # An integer is exactly representable in the
-                    # destination iff the round-trip preserves it
-                    # An int beyond the destination float's range
-                    # (e.g. 10**400 under FP32) raises OverflowError
-                    # on the cast — refuse rather than let it escape
-                    # as an unhandled 500 (the round-10 guard, restored).
+                    # destination iff the round-trip preserves it.
+                    # Compare as a Python integer: np.float64
+                    # comparison promotes the Python int through
+                    # float64, which rounds integers beyond 2^53
+                    # and masks the mismatch (2^53+1 rounds to
+                    # 2^53 on both sides of the !=). int() is
+                    # exact. Values beyond the destination float's
+                    # range (e.g. 10**400) raise OverflowError on
+                    # the cast — refuse rather than let it escape
+                    # as an unhandled 500.
                     try:
-                        if np.float64(np.dtype(dtype).type(v)) != v:
+                        if int(np.dtype(dtype).type(v)) != v:
                             return False
                     except (OverflowError, ValueError):
                         return False

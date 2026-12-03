@@ -81,7 +81,9 @@ def create_app(
         if settings.rest_worker_json:
             from .worker import RawEndpoints
 
-            json_infer = RawEndpoints(data_plane).infer
+            json_infer = RawEndpoints(
+                data_plane, compact_floats=settings.rest_json_compact_floats
+            ).infer
 
         binary_infer = BinaryTensorEndpoints(
             data_plane, json_infer=json_infer, worker_binary=settings.rest_worker_binary
@@ -115,7 +117,9 @@ def create_app(
     elif settings.rest_worker_json:
         from .worker import RawEndpoints
 
-        infer_endpoint = RawEndpoints(data_plane).infer
+        infer_endpoint = RawEndpoints(
+            data_plane, compact_floats=settings.rest_json_compact_floats
+        ).infer
         # A Request argument avoids frontend JSON conversion. Preserve the
         # public body schema even though FastAPI no longer parses it here.
         inference_openapi = {
@@ -277,7 +281,7 @@ def create_app(
     # (no task creation, unlike BaseHTTPMiddleware). Registered
     # outermost so the ContextVar is set before any handler or
     # downstream middleware serializes a response.
-    from ..codecs.json import _json_compact_floats_var
+    from ..codecs.json import _CompactFloatsFlag
 
     _compact_flag = settings.rest_json_compact_floats
 
@@ -286,11 +290,13 @@ def create_app(
             self.app = app
 
         async def __call__(self, scope, receive, send):
-            token = _json_compact_floats_var.set(_compact_flag)
+            # Set the per-request override; the middleware's token
+            # reset restores the process default on exit.
+            token = _CompactFloatsFlag._override.set(_compact_flag)
             try:
                 await self.app(scope, receive, send)
             finally:
-                _json_compact_floats_var.reset(token)
+                _CompactFloatsFlag._override.reset(token)
 
     app.add_middleware(_CompactFloatsASGIMiddleware)
 

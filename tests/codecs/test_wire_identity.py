@@ -363,13 +363,7 @@ def test_compact_floats_default_off(monkeypatch):
     form (the pre-change pipeline's output)."""
     import mlserver.codecs.json as _jsoncodec
 
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)(
-            "_json_compact_floats", default=False
-        ),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
     payload = np.array([0.1, 1.5], dtype=np.float32)
     wire = _wire_bytes(payload)
     ref = _reference_bytes(payload)
@@ -383,11 +377,7 @@ def test_compact_floats_opt_in(monkeypatch):
     values, DIFFERENT text (the documented trade)."""
     import mlserver.codecs.json as _jsoncodec
 
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)("_json_compact_floats", default=True),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
     payload = np.array([0.1, 1.5], dtype=np.float32)
     wire = _wire_bytes(payload)
     ref = _reference_bytes(payload)
@@ -409,19 +399,9 @@ def test_compact_floats_opt_in_smaller_payload(monkeypatch):
 
     import mlserver.codecs.json as _jsoncodec
 
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)(
-            "_json_compact_floats", default=False
-        ),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
     wide = _wire_bytes(payload)
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)("_json_compact_floats", default=True),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
     compact = _wire_bytes(payload)
 
     assert len(compact) < len(wide) * 0.75  # measured ~52%
@@ -432,11 +412,7 @@ def test_compact_floats_json_mode_unaffected(monkeypatch):
     (model_dump_json) keeps the list form either way."""
     import mlserver.codecs.json as _jsoncodec
 
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)("_json_compact_floats", default=True),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
     payload = np.array([0.1, 1.5], dtype=np.float32)
     resp = _response(payload)
     assert resp.model_dump_json()  # no raise, list path
@@ -449,13 +425,7 @@ def test_compact_floats_other_dtypes_unaffected(monkeypatch):
     import mlserver.codecs.json as _jsoncodec
 
     for dtype in ("float64", "int32", "bool"):
-        monkeypatch.setattr(
-            _jsoncodec,
-            "_json_compact_floats_var",
-            type(_jsoncodec._json_compact_floats_var)(
-                "_json_compact_floats", default=True
-            ),
-        )
+        monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
         payload = np.array([1, 2], dtype=dtype)
         assert _wire_bytes(payload) == _reference_bytes(payload)
 
@@ -477,19 +447,9 @@ def test_compact_floats_special_values_unchanged(monkeypatch):
             exclude_unset=True, context={"_mlserver_internal_render": True}
         )
 
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)(
-            "_json_compact_floats", default=False
-        ),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
     wide = encode_to_json_bytes({"d": _internal_dump()})
-    monkeypatch.setattr(
-        _jsoncodec,
-        "_json_compact_floats_var",
-        type(_jsoncodec._json_compact_floats_var)("_json_compact_floats", default=True),
-    )
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
     compact = encode_to_json_bytes({"d": _internal_dump()})
 
     # the compact leg really is compact: the shortest-repr token for
@@ -622,7 +582,9 @@ def test_sse_encode_handles_strided_and_big_endian_roots():
     assert b"data: " in event.encode()
 
 
-def test_float32_bridge_renders_widened_form_through_model_dump():
+def test_float32_bridge_renders_widened_form_through_model_dump(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """The float32-to-float64 byte-identity bridge, exercised through
     the full TensorData path: a float32 root containing a value whose
     shortest text differs from its widened form (0.1) must render the
@@ -647,8 +609,14 @@ def test_float32_bridge_renders_widened_form_through_model_dump():
     assert (
         native_data.dtype == np.float64
     ), f"the widening bridge did not run: dtype={native_data.dtype}"
+    # Compact-float mode must be OFF for this test: the compact form
+    # would render 0.1's shortest float32 text on the ndarray leg and
+    # break the widened-form byte parity below.
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
     native_bytes = encode_to_json_bytes(native_dumped)
-    listed_bytes = encode_to_json_bytes(listed.model_dump())
+    listed_bytes = encode_to_json_bytes(listed.model_dump(exclude_unset=True))
     assert native_bytes == listed_bytes
     # The widened form (0.1's float32 value as float64), not the
     # shortest float32 text "0.1"

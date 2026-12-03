@@ -49,9 +49,35 @@ def _encode_object_to_bytes(obj: Any) -> str:
 # each see their own setting). set_json_compact_floats sets the
 # PROCESS-LEVEL default — workers and direct serializer calls
 # outside a request context see this value.
-_json_compact_floats_var: ContextVar[bool] = ContextVar(
-    "_json_compact_floats", default=False
-)
+class _CompactFloatsFlag:
+    """Process-level default + per-request ContextVar override.
+
+    The class attribute is truly process-wide (visible from any
+    context, matching the module global it replaces). The ContextVar
+    is the per-request override set by the ASGI middleware — when
+    present it takes precedence; when absent (direct serializer calls,
+    worker processes without the middleware) the process default
+    applies.
+    """
+
+    _default: bool = False
+    _override: ContextVar["bool | None"] = ContextVar(
+        "_compact_floats_override", default=None
+    )
+
+    @classmethod
+    def set_default(cls, value: bool) -> None:
+        cls._default = value
+
+    @classmethod
+    def get(cls) -> bool:
+        override = cls._override.get()
+        if override is not None:
+            return override
+        return cls._default
+
+
+_json_compact_floats_var = _CompactFloatsFlag._override
 
 # JSON-mode conversion for non-ndarray response values (see
 # json_mode_convert): built once — it runs on the response hot path.
@@ -63,17 +89,17 @@ def set_json_compact_floats(enabled: bool) -> None:
     (see Settings). Per-request scoping is handled by the ASGI
     middleware in mlserver.rest.app — each app's requests override
     this default for their duration."""
-    _json_compact_floats_var.set(enabled)
+    _CompactFloatsFlag.set_default(enabled)
 
 
 def json_compact_floats_enabled() -> bool:
     """Read the compact-FP32 JSON rendering opt-in's current value.
 
-    Reads the ContextVar at call time: inside a request it reflects
-    the serving app's setting (set by middleware); outside a request
-    it reflects the process-level default (set at bootstrap).
+    Inside a request it reflects the serving app's per-request
+    setting (set by the ASGI middleware); outside a request it
+    reflects the process-level default (set at bootstrap).
     """
-    return _json_compact_floats_var.get()
+    return _CompactFloatsFlag.get()
 
 
 def encode_to_json_bytes(v: Any) -> bytes:

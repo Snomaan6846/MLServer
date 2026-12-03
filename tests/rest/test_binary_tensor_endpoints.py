@@ -915,3 +915,71 @@ def test_encode_output_bytes_object_array_rework_edge_cases():
         _encode_output_bytes(out("FP32", np.array([7, 0.5], dtype=object)))
         == np.array([7.0, 0.5], dtype="<f4").tobytes()
     )
+
+
+def test_encode_output_bytes_object_integer_beyond_float53_refuses():
+    """A Python integer beyond float64's exact range (2^53 + 1) under
+    FP32 must refuse: the float64 comparison would round BOTH sides
+    to 2^53 and mask the mismatch. The int() comparison catches it."""
+    import numpy as np
+
+    from mlserver.rest.binary import BinaryTensorError, _encode_output_bytes
+    from mlserver.types import ResponseOutput, TensorData
+
+    # 2^53 + 1 is not exactly representable in float32 (or float64)
+    out = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([2**53 + 1], dtype=object)),
+    )
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out)
+
+    # The SAME integer inside a mixed object array: the per-element
+    # integer check must fire BEFORE the same-kind float promotion of
+    # the 0.5 peer (the promotion path alone would round the
+    # comparison on both sides and pack the changed value).
+    out_mixed = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[2],
+        data=TensorData(root=np.array([2**53 + 1, 0.5], dtype=object)),
+    )
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out_mixed)
+
+    # 2^63 + 1 under FP32: beyond float32's exact range and NOT
+    # exactly representable in float64 either — refuses rather than
+    # packing the float64-rounded 2^63.
+    out_63 = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([2**63 + 1], dtype=object)),
+    )
+    with pytest.raises(BinaryTensorError):
+        _encode_output_bytes(out_63)
+
+    # 2^53 IS exactly representable in float64 (but not float32 —
+    # float32 has only 24 mantissa bits, so it rounds)
+    out2 = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1],
+        data=TensorData(root=np.array([2**24], dtype=object)),
+    )
+    assert _encode_output_bytes(out2) is not None
+
+    # An exactly representable large integer inside a mixed object
+    # array still packs alongside its float peer.
+    out_mixed_ok = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[2],
+        data=TensorData(root=np.array([2**24, 0.5], dtype=object)),
+    )
+    assert (
+        _encode_output_bytes(out_mixed_ok)
+        == np.array([float(2**24), 0.5], dtype="<f4").tobytes()
+    )

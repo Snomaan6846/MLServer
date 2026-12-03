@@ -157,6 +157,12 @@ async def process_raw_request(
         body, headers = request.method_args
         if not isinstance(body, bytes) or not isinstance(headers, dict):
             raise TypeError("Raw REST inference requires bytes and HTTP headers")
+        # The dispatching app's compact-floats opt-in: the worker
+        # renders the JSON reply, so the app's setting must travel
+        # with the request — the worker's process default belongs to
+        # a different app otherwise (several apps can share one
+        # worker pool in a single process).
+        compact_floats = request.method_kwargs.get("compact_floats")
         # Binary frames are only honored when the extension is enabled: a
         # stray Inference-Header-Content-Length on a JSON request must not
         # bypass the rest_binary_tensor opt-in (a smuggled frame parses as
@@ -189,27 +195,40 @@ async def process_raw_request(
         inference_succeeded = True
         started = perf_counter()
         try:
-            if binary_request:
-                # Import at the dispatch boundary: binary_endpoints imports
-                # this module, so the dependency is deferred to call time.
-                from .binary_endpoints import encode_worker_binary_reply
+            # Scope the app's compact-floats opt-in around the render:
+            # the reply bytes are produced here, in the worker.
+            from ..codecs.json import _CompactFloatsFlag
 
-                try:
-                    reply = encode_worker_binary_reply(response, payload)
-                except BinaryTensorError as error:
-                    # Mirror the frontend endpoint: an output that
-                    # cannot be represented under its declared
-                    # datatype is a model error (500), not a mistyped
-                    # inline-JSON fallback.
-                    reply = RawReply(
-                        encode_to_json_bytes({"detail": error.detail}),
-                        {},
-                        status=500,
-                    )
-            else:
-                response_headers = extract_headers(response) or {}
-                encoded = encode_response(response)
-                reply = RawReply(encoded, response_headers)
+            token = (
+                _CompactFloatsFlag._override.set(compact_floats)
+                if compact_floats is not None
+                else None
+            )
+            try:
+                if binary_request:
+                    # Import at the dispatch boundary: binary_endpoints imports
+                    # this module, so the dependency is deferred to call time.
+                    from .binary_endpoints import encode_worker_binary_reply
+
+                    try:
+                        reply = encode_worker_binary_reply(response, payload)
+                    except BinaryTensorError as error:
+                        # Mirror the frontend endpoint: an output that
+                        # cannot be represented under its declared
+                        # datatype is a model error (500), not a mistyped
+                        # inline-JSON fallback.
+                        reply = RawReply(
+                            encode_to_json_bytes({"detail": error.detail}),
+                            {},
+                            status=500,
+                        )
+                else:
+                    response_headers = extract_headers(response) or {}
+                    encoded = encode_response(response)
+                    reply = RawReply(encoded, response_headers)
+            finally:
+                if token is not None:
+                    _CompactFloatsFlag._override.reset(token)
         finally:
             conversion_duration += perf_counter() - started
         reply.conversion_duration = conversion_duration
@@ -230,8 +249,17 @@ async def process_raw_request(
 
 
 class RawEndpoints:
-    def __init__(self, data_plane: DataPlane):
+    def __init__(
+        self,
+        data_plane: DataPlane,
+        compact_floats: bool | None = None,
+    ):
         self._data_plane = data_plane
+        # The dispatching app's compact-floats opt-in, forwarded to
+        # the worker so the worker-side render honours THIS app's
+        # setting (None: not specified — the worker keeps its process
+        # default, for direct users of this class).
+        self._compact_floats = compact_floats
 
     async def infer(
         self, request: Request, model_name: str, model_version: str | None = None
@@ -279,6 +307,11 @@ class RawEndpoints:
                     model_version=model.version,
                     method_name=RAW_INFER_METHOD,
                     method_args=[body, headers],
+                    method_kwargs=(
+                        {"compact_floats": self._compact_floats}
+                        if self._compact_floats is not None
+                        else {}
+                    ),
                 )
                 try:
                     response = await model._dispatcher.dispatch_request(message)

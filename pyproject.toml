@@ -65,7 +65,7 @@ uvloop = {version = "*", markers = "sys_platform != 'win32' and (sys_platform !=
 pydantic = "^2.7.1"
 pydantic-settings = "^2.3.0"
 python-multipart = ">=0.0.31,<0.0.33"
-pyzmq = {version = "27.2.0", optional = true}
+pyzmq = "^27.3.0"
 
 opentelemetry-sdk = "^1.22.0"
 opentelemetry-instrumentation-fastapi = ">=0.43b0"
@@ -104,10 +104,15 @@ types-orjson = "3.6.2"
 types-aiofiles = "24.1.0.20250516"
 types-requests = "2.32.0.20250602"
 black = "24.8.0"
-pip-licenses = "5.5.5"
 pytest-xdist = "3.6.1"
 filelock = "^3.13.1"
 httpx-sse = ">=0.3.1,<0.5.0"
+
+[tool.poetry.group.license-tools]
+optional = true
+
+[tool.poetry.group.license-tools.dependencies]
+pip-licenses = "5.5.5"
 
 [tool.poetry.group.docker.dependencies]
 tensorflow = "^2.16"
@@ -169,9 +174,6 @@ sphinx-click = "6.0.0"
 sphinx_design = "0.4.1"
 sphinx-autobuild = "2024.4.16"
 sphinx-copybutton = "^0.5.2"
-
-[tool.poetry.extras]
-zmq = ["pyzmq"]
 
 [build-system]
 requires = ["poetry-core"]
