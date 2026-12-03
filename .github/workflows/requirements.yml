@@ -247,12 +247,13 @@ jobs:
           reviewers: ${{ github.repository == 'opendatahub-io/MLServer' && steps.owners_reviewers.outputs.reviewers || '' }}
 
   notify-slack:
-    needs: [generate, create-pr]
+    needs: [setup, generate, create-pr]
     if: >-
       always()
       && github.repository == 'opendatahub-io/MLServer'
       && (needs.generate.result == 'success' || needs.generate.result == 'failure'
-          || needs.create-pr.result == 'failure')
+          || needs.create-pr.result == 'failure'
+          || needs.setup.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -277,6 +278,7 @@ jobs:
         if: env.SLACK_WEBHOOK_URL != ''
         id: payload
         env:
+          SETUP_RESULT: ${{ needs.setup.result }}
           GEN_RESULT: ${{ needs.generate.result }}
           PR_RESULT: ${{ needs.create-pr.result }}
           DOWNLOAD_OUTCOME: ${{ steps.download-markers.outcome }}
@@ -285,7 +287,7 @@ jobs:
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
-          if [[ "$GEN_RESULT" == "failure" || "$PR_RESULT" == "failure" ]]; then
+          if [[ "$SETUP_RESULT" == "failure" || "$GEN_RESULT" == "failure" || "$PR_RESULT" == "failure" ]]; then
             # --- Failure notification ---
             jq -n \
               --arg branch "$BASE_BRANCH" \
@@ -447,7 +449,8 @@ jobs:
       - name: Notify Chai Bot
         if: >-
           !cancelled()
-          && (needs.generate.result == 'failure' || needs.create-pr.result == 'failure')
+          && (needs.setup.result == 'failure'
+              || needs.generate.result == 'failure' || needs.create-pr.result == 'failure')
           && env.CHAI_WEBHOOK_URL != ''
         env:
           WORKFLOW: ${{ github.workflow }}
@@ -463,13 +466,14 @@ jobs:
             --arg repo     "$REPO" \
             --arg branch   "$BRANCH" \
             '{status: $status, workflow: $workflow, run_url: $run_url, repo: $repo, branch: $branch}')"
-          if response="$(curl -sS --fail-with-body --retry 3 \
+          if http_code="$(curl -sS --fail-with-body --retry 3 \
             --connect-timeout 10 --max-time 30 --retry-max-time 60 \
             -X POST "$CHAI_WEBHOOK_URL" \
             -H "Authorization: Bearer $CHAI_WEBHOOK_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "$payload")"; then
-            echo "Chai Bot notified: $response"
+            -d "$payload" \
+            -o /dev/null -w '%{http_code}')"; then
+            echo "Chai Bot notified (HTTP $http_code)."
           else
             echo "::warning::Chai Bot webhook notification failed — the Slack notification was not affected."
           fi
