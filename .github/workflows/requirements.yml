@@ -446,13 +446,14 @@ jobs:
 
       - name: Notify Chai Bot
         if: >-
-          (needs.generate.result == 'failure' || needs.create-pr.result == 'failure')
+          !cancelled()
+          && (needs.generate.result == 'failure' || needs.create-pr.result == 'failure')
           && env.CHAI_WEBHOOK_URL != ''
         env:
           WORKFLOW: ${{ github.workflow }}
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: ${{ env.BASE_BRANCH }}
         run: |
           set -euo pipefail
           payload="$(jq -n \
@@ -463,6 +464,7 @@ jobs:
             --arg branch   "$BRANCH" \
             '{status: $status, workflow: $workflow, run_url: $run_url, repo: $repo, branch: $branch}')"
           if response="$(curl -sS --fail-with-body --retry 3 \
+            --connect-timeout 10 --max-time 30 --retry-max-time 60 \
             -X POST "$CHAI_WEBHOOK_URL" \
             -H "Authorization: Bearer $CHAI_WEBHOOK_TOKEN" \
             -H "Content-Type: application/json" \
