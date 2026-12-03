@@ -16,6 +16,7 @@ root of the model repository. They can also be set with environment variables.
 | `rest_worker_json` | `false` | `MLSERVER_REST_WORKER_JSON` |
 | `rest_binary_tensor` | `false` | `MLSERVER_REST_BINARY_TENSOR` |
 | `rest_worker_binary` | `false` | `MLSERVER_REST_WORKER_BINARY` |
+| `rest_json_compact_floats` | `false` | `MLSERVER_REST_JSON_COMPACT_FLOATS` |
 | `parallel_inference_transport` | `"queue"` | `MLSERVER_PARALLEL_INFERENCE_TRANSPORT` |
 
 For example, the following enables all four options with two worker processes:
@@ -30,14 +31,14 @@ For example, the following enables all four options with two worker processes:
 }
 ```
 
-Install the optional `zmq` extra before selecting that transport. In a
+The transport's PyZMQ dependency ships with MLServer. In a
 Poetry-managed application, use:
 
 ```bash
-poetry add "mlserver[zmq]"
+poetry add "mlserver"
 ```
 
-From an MLServer source checkout, use `poetry install -E zmq` instead. Then start
+From an MLServer source checkout, use `poetry install` instead. Then start
 the repository normally:
 
 ```bash
@@ -111,6 +112,18 @@ appended after a JSON footer carrying a `binary_data_size` parameter per
 binary output. Outputs that negotiate JSON keep inline data, so a request
 can mix both. Malformed binary frames return `400` responses.
 
+An output whose values cannot be represented under its declared
+datatype returns a structured `500` instead of silently packing
+corrupted bytes: integers outside the declared range, non-integral
+floats under an integer declaration, integers not exactly
+representable under a float declaration, and BOOL values other than
+0/1 from sources wider than BOOL's one-byte storage (the wire byte
+must be exactly 0 or 1). Previous releases silently truncated,
+wrapped or coerced such values. An output that negotiates inline JSON
+is unaffected — it receives the lossless values, exactly as before.
+Note the transport difference: the gRPC raw path canonicalises
+non-zero BOOL bytes to 1, where the binary REST path refuses them.
+
 Enable this only when the input codecs of models receiving binary requests
 accept NumPy-backed tensor data, such as the ONNX runtime's default NumPy
 codec — the same compatibility consideration as raw FP32 gRPC inputs.
@@ -147,8 +160,8 @@ when model lookup fails — matching the JSON path's error priority.
 ### ZeroMQ Inference Transport
 
 `parallel_inference_transport="zmq"` uses local ZeroMQ IPC sockets for inference
-requests and replies when parallel inference is enabled. It requires the optional
-PyZMQ dependency provided by the `zmq` extra. Model load/unload messages continue
+requests and replies when parallel inference is enabled. It uses the PyZMQ
+dependency, installed by default. Model load/unload messages continue
 to use multiprocessing queues. Pickle serialization and round-robin worker
 selection remain in use; this transport does not provide shared-memory or
 zero-copy dispatch.
@@ -157,6 +170,29 @@ The JSON and gRPC conversion options work with either transport. Compare
 `"queue"` and `"zmq"` at representative loads, including low concurrency. To
 return to the default transport, set `parallel_inference_transport` to
 `"queue"` and restart.
+
+### Compact FP32 JSON Responses
+
+`rest_json_compact_floats=true` renders FP32 tensor data on REST JSON
+responses with the shortest float32 round-trip text instead of the
+default widened float64 form — roughly 45–50% smaller response text on
+representative FP32 tensors (measured 47.7% on a 28K-float payload),
+and slightly faster to serialize.
+
+This is a **wire-visible change**: the JSON text differs from the default
+rendering, while the parsed float32 values are identical. Enable it only
+when consumers convert parsed values to float32 before comparison (or
+accept the precision difference): ordinary float64 parses of the two
+forms differ — `0.1` and `0.10000000149011612` are unequal as float64
+even though both round to the same float32. The compact form applies to
+NumPy-backed FP32 tensor data — the form codec-encoded outputs carry;
+FP32 data supplied as plain Python lists keeps the widened text. A
+masked FP32 array serializes to a list (masked entries render as
+`null` on the wire), so it falls under the list-backed scope: it keeps
+the widened text. The
+setting applies to both the endpoint and the worker serializer paths;
+JSON-mode parameter dumps (datetimes, decimals, durations) are unaffected.
+
 
 ## ONNX CUDA Settings
 

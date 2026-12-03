@@ -133,6 +133,12 @@ class Worker(Process):
         return self.__executor
 
     def run(self):
+        # The compact-FP32 opt-in must match the serving processes:
+        # workers can end up serialising responses themselves.
+        from ..codecs.json import set_json_compact_floats
+
+        set_json_compact_floats(self._settings.rest_json_compact_floats)
+
         ctx = nullcontext()
         if self._env:
             ctx = self._env

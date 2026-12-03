@@ -16,7 +16,7 @@ from typing import Any, TYPE_CHECKING
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -27,14 +27,14 @@ from ..parallel.logging import logger
 from ..types import InferenceRequest, InferenceResponse
 from ..utils import extract_headers, insert_headers
 
-from .binary import is_binary_request
+from .binary import BinaryTensorError, is_binary_request
+from .utils import _RESPONSE_ADAPTER, encode_inference_response_bytes
 
 if TYPE_CHECKING:
     from ..parallel.messages import ModelRequestMessage, ModelResponseMessage
     from ..parallel.worker import Worker
 
 RAW_INFER_METHOD = "__mlserver_rest_worker_infer__"
-_RESPONSE_ADAPTER: TypeAdapter[InferenceResponse] = TypeAdapter(InferenceResponse)
 _CONVERSION_DURATION_ATTR = "_rest_conversion_duration"
 _INFERENCE_SUCCEEDED_ATTR = "_rest_inference_succeeded"
 
@@ -116,10 +116,12 @@ def parse_body(body: bytes, json_content: bool = True) -> InferenceRequest | Raw
 def encode_response(response: InferenceResponse) -> bytes:
     """Apply the same validated schema and serialization flags as REST."""
     checked = _RESPONSE_ADAPTER.validate_python(response, from_attributes=True)
-    content = _RESPONSE_ADAPTER.dump_python(
-        checked, mode="json", by_alias=True, exclude_unset=True, exclude_none=True
-    )
-    return encode_to_json_bytes(content)
+    # The SAME serializer as the endpoint: python-mode dump
+    # (ndarray roots to orjson's OPT_SERIALIZE_NUMPY — the
+    # compact-floats opt-in applies) with the metadata's JSON-mode
+    # scalar conversion. A JSON-mode dump here widened FP32 tensors
+    # to Python floats before encoding, making the flag inert.
+    return encode_inference_response_bytes(checked)
 
 
 def _parse_worker_binary(
@@ -130,7 +132,7 @@ def _parse_worker_binary(
     Mirrors the frontend endpoint's ``BinaryTensorError`` handling so both
     processing locations return the same status and body.
     """
-    from .binary import BinaryTensorError, get_header_length, parse_binary_request
+    from .binary import get_header_length, parse_binary_request
 
     try:
         payload, _ = parse_binary_request(body, get_header_length(headers))
@@ -192,7 +194,18 @@ async def process_raw_request(
                 # this module, so the dependency is deferred to call time.
                 from .binary_endpoints import encode_worker_binary_reply
 
-                reply = encode_worker_binary_reply(response, payload)
+                try:
+                    reply = encode_worker_binary_reply(response, payload)
+                except BinaryTensorError as error:
+                    # Mirror the frontend endpoint: an output that
+                    # cannot be represented under its declared
+                    # datatype is a model error (500), not a mistyped
+                    # inline-JSON fallback.
+                    reply = RawReply(
+                        encode_to_json_bytes({"detail": error.detail}),
+                        {},
+                        status=500,
+                    )
             else:
                 response_headers = extract_headers(response) or {}
                 encoded = encode_response(response)

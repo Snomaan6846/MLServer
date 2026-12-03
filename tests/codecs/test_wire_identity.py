@@ -88,8 +88,8 @@ def test_json_mode_dump_unchanged_per_dtype(dtype):
 
 def test_wire_bytes_identical_mixed_outputs():
     """One response with FP32 + FP64 + INT32 + BOOL outputs, through
-    the internal-context render (the native ndarray render the
-    serving paths pass the _mlserver_internal_render flag for)."""
+    the ACTUAL serving entry (encode_inference_response_bytes — the
+    native ndarray render with the metadata's JSON-mode conversion)."""
     payloads = [
         np.array([[1.5, 2.5]], dtype=np.float32),
         np.array([[1.5, 2.5]], dtype=np.float64),
@@ -102,11 +102,9 @@ def test_wire_bytes_identical_mixed_outputs():
     ]
     resp = InferenceResponse(model_name="m", outputs=outputs)
 
-    wire = encode_to_json_bytes(
-        resp.model_dump(
-            exclude_unset=True, context={"_mlserver_internal_render": True}
-        )
-    )
+    from mlserver.rest.utils import encode_inference_response_bytes
+
+    wire = encode_inference_response_bytes(resp)
     ref = orjson.dumps(resp.model_dump(mode="json", exclude_unset=True))
     assert wire == ref
 
@@ -186,14 +184,17 @@ def test_sse_wire_bytes_identical():
 
 
 def test_full_rest_path_byte_identity(monkeypatch) -> None:
-    """The native render through the internal context flag: a flagless
-    model_dump here would compare the public list path against itself
-    and never exercise the native branch. The spy on the internal-only
-    render hook PROVES the native branch fired (the list fallback
-    renders identical bytes and cannot be distinguished by the
-    comparison alone)."""
+    """The exact unary REST semantics: the endpoint's actual serving
+    entry (encode_inference_response_bytes — the native ndarray render
+    for FP32, the JSON-mode metadata conversion). A hand-rolled
+    flagless model_dump here would compare the public list path
+    against itself and never exercise the native branch. The spy on
+    the internal-only copy hook PROVES the native branch fired (the
+    list fallback renders identical bytes and cannot be distinguished
+    by the comparison alone)."""
     payload = np.array([[1.5, 2.5]], dtype=np.float32)
     resp = _response(payload)
+    from mlserver.rest.utils import encode_inference_response_bytes
 
     seen: list[str] = []
     original = TensorData._native_render_root
@@ -203,11 +204,7 @@ def test_full_rest_path_byte_identity(monkeypatch) -> None:
         return original(flat, info)
 
     monkeypatch.setattr(TensorData, "_native_render_root", staticmethod(spy))
-    wire = encode_to_json_bytes(
-        resp.model_dump(
-            exclude_unset=True, context={"_mlserver_internal_render": True}
-        )
-    )
+    wire = encode_inference_response_bytes(resp)
     assert seen == ["ndarray"], (
         f"the native render never fired (calls: {seen}) — the response "
         "took the list path"
