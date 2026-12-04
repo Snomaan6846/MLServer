@@ -15,6 +15,8 @@ env:
   PYTHON_VERSION: "3.12"
   POETRY_VERSION: "2.5.1"
   SLACK_WEBHOOK_URL: ${{ secrets.ALERTS_MLSERVER_CHANNEL_SLACK_WEBHOOK_URL }}
+  CHAI_WEBHOOK_URL: ${{ secrets.CHAI_WEBHOOK_URL }}
+  CHAI_WEBHOOK_TOKEN: ${{ secrets.CHAI_WEBHOOK_TOKEN }}
 
 permissions:
   contents: write
@@ -380,3 +382,34 @@ jobs:
                 }
               ]
             }
+
+      - name: Notify Chai Bot
+        if: >-
+          !cancelled()
+          && job.status == 'failure'
+          && env.CHAI_WEBHOOK_URL != ''
+        env:
+          WORKFLOW: ${{ github.workflow }}
+          RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ env.RELEASE_BRANCH }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -n \
+            --arg status   "failure" \
+            --arg workflow "$WORKFLOW" \
+            --arg run_url  "$RUN_URL" \
+            --arg repo     "$REPO" \
+            --arg branch   "$BRANCH" \
+            '{status: $status, workflow: $workflow, run_url: $run_url, repo: $repo, branch: $branch}')"
+          if http_code="$(curl -sS --fail-with-body --retry 3 \
+            --connect-timeout 10 --max-time 30 --retry-max-time 60 \
+            -X POST "$CHAI_WEBHOOK_URL" \
+            -H "Authorization: Bearer $CHAI_WEBHOOK_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            -o /dev/null -w '%{http_code}')"; then
+            echo "Chai Bot notified (HTTP $http_code)."
+          else
+            echo "::warning::Chai Bot webhook notification failed — the Slack notification was not affected."
+          fi
