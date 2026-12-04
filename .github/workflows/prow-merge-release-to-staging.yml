@@ -16,7 +16,6 @@ env:
   POETRY_VERSION: "2.5.1"
   SLACK_WEBHOOK_URL: ${{ secrets.ALERTS_MLSERVER_CHANNEL_SLACK_WEBHOOK_URL }}
   CHAI_WEBHOOK_URL: ${{ secrets.CHAI_WEBHOOK_URL }}
-  CHAI_WEBHOOK_TOKEN: ${{ secrets.CHAI_WEBHOOK_TOKEN }}
 
 permissions:
   contents: write
@@ -389,6 +388,7 @@ jobs:
           && job.status == 'failure'
           && env.CHAI_WEBHOOK_URL != ''
         env:
+          CHAI_WEBHOOK_TOKEN: ${{ secrets.CHAI_WEBHOOK_TOKEN }}
           WORKFLOW: ${{ github.workflow }}
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           REPO: ${{ github.repository }}
