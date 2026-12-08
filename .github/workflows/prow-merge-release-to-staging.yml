@@ -157,7 +157,10 @@ jobs:
 
             case "$file" in
               pyproject.toml|poetry.lock|docs/conf.py|mlserver/version.py|runtimes/*/pyproject.toml|runtimes/*/poetry.lock)
-                if git cat-file -e "origin/$TARGET_BRANCH:$file" 2>/dev/null; then
+                if ! git cat-file -e "origin/$RELEASE_BRANCH:$file" 2>/dev/null; then
+                  echo "Removing $file (deleted on $RELEASE_BRANCH)"
+                  git rm -f --ignore-unmatch "$file"
+                elif git cat-file -e "origin/$TARGET_BRANCH:$file" 2>/dev/null; then
                   echo "Keeping $file from $TARGET_BRANCH"
                   git restore --source "origin/$TARGET_BRANCH" --staged --worktree -- "$file"
                 else
@@ -167,7 +170,10 @@ jobs:
                 ;;
 
               runtimes/*/*/version.py)
-                if git cat-file -e "origin/$TARGET_BRANCH:$file" 2>/dev/null; then
+                if ! git cat-file -e "origin/$RELEASE_BRANCH:$file" 2>/dev/null; then
+                  echo "Removing $file (deleted on $RELEASE_BRANCH)"
+                  git rm -f --ignore-unmatch "$file"
+                elif git cat-file -e "origin/$TARGET_BRANCH:$file" 2>/dev/null; then
                   echo "Keeping $file from $TARGET_BRANCH"
                   git restore --source "origin/$TARGET_BRANCH" --staged --worktree -- "$file"
                 else
