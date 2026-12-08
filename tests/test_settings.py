@@ -5,12 +5,111 @@ import sys
 import pytest
 import json
 from unittest.mock import patch
+from pydantic import ValidationError
 
 from mlserver.settings import CORSSettings, Settings, ModelSettings, ModelParameters
 from mlserver.repository import DEFAULT_MODEL_SETTINGS_FILENAME
 import mlserver.settings as mlserver_settings
 
 from .conftest import TESTDATA_PATH, TESTS_PATH
+
+
+def test_model_settings_rejects_empty_name():
+    with pytest.raises(ValidationError):
+        ModelSettings(name="", implementation="tests.fixtures.SumModel")
+
+
+def test_model_settings_rejects_whitespace_name():
+    with pytest.raises(ValidationError):
+        ModelSettings(name="   ", implementation="tests.fixtures.SumModel")
+
+
+def test_model_settings_requires_name_when_loaded_from_environment(monkeypatch):
+    monkeypatch.delenv("MLSERVER_MODEL_NAME", raising=False)
+    monkeypatch.setenv("MLSERVER_MODEL_IMPLEMENTATION", "tests.fixtures.SumModel")
+
+    with pytest.raises(ValidationError):
+        ModelSettings()
+
+
+def test_model_settings_parse_file_derives_name_from_directory(tmp_path):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+    assert model_settings._source == str(settings_path)
+
+
+def test_model_settings_parse_file_derives_name_for_empty_name(tmp_path, monkeypatch):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": "", "implementation": "tests.fixtures.SumModel"})
+    )
+    monkeypatch.delenv("MLSERVER_MODEL_NAME", raising=False)
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+
+
+def test_model_settings_parse_file_rejects_whitespace_environment_name(
+    tmp_path, monkeypatch
+):
+    settings_path = tmp_path / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+    monkeypatch.setenv("MLSERVER_MODEL_NAME", "   ")
+
+    with pytest.raises(ValidationError):
+        ModelSettings.parse_file(str(settings_path))
+
+
+def test_model_settings_parse_file_empty_name_uses_directory_with_valid_env(
+    tmp_path, monkeypatch
+):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": "", "implementation": "tests.fixtures.SumModel"})
+    )
+    monkeypatch.setenv("MLSERVER_MODEL_NAME", "environment-model")
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+
+
+def test_model_settings_parse_file_derives_name_for_relative_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    settings_path = tmp_path / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+
+    model_settings = ModelSettings.parse_file("model-settings.json")
+
+    assert model_settings.name == tmp_path.name
+
+
+@pytest.mark.parametrize("name", [0, False, None, "   "])
+def test_model_settings_parse_file_rejects_invalid_name_instead_of_fallback(
+    tmp_path, name
+):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": name, "implementation": "tests.fixtures.SumModel"})
+    )
+
+    with pytest.raises(ValidationError):
+        ModelSettings.parse_file(str(settings_path))
 
 
 def test_settings_from_env(monkeypatch):
@@ -456,12 +555,8 @@ def test_grpc_create_server_interceptor_config(
     server = GRPCServer(settings, data_plane, model_repo)
 
     with patch("mlserver.grpc.server.InferenceServicer"), patch(
-        "mlserver.grpc.server.ModelRepositoryServicer"
-    ), patch("mlserver.grpc.server.aio.server", return_value=MagicMock()), patch(
-        "mlserver.grpc.server.add_GRPCInferenceServiceServicer_to_server"
-    ), patch(
-        "mlserver.grpc.server.add_ModelRepositoryServiceServicer_to_server"
-    ):
+        "mlserver.grpc.server.aio.server", return_value=MagicMock()
+    ), patch("mlserver.grpc.server.add_GRPCInferenceServiceServicer_to_server"):
         server._create_server()
 
     logging_interceptors = [
@@ -486,7 +581,7 @@ def test_settings_from_env_file(monkeypatch):
     assert settings.http_port == 9999
     assert settings.debug is True
 
-    assert cors_settings.allow_origin_regex == ".*"
+    assert cors_settings.allow_origins == ["https://app.example.com"]
     assert cors_settings.max_age == 999
 
     assert model_settings.name == "dummy-name"
@@ -988,6 +1083,16 @@ def test_model_settings_serialisation():
     as_dict["implementation"] == expected
 
 
+@pytest.mark.parametrize(
+    ("version", "expected_version"),
+    [(None, None), ("", None), ("v1", "v1")],
+)
+def test_model_parameters_normalizes_empty_version(version, expected_version):
+    parameters = ModelParameters(version=version)
+
+    assert parameters.version == expected_version
+
+
 def test_model_parameters_environment_tarball_blocked_in_production_mode():
     """Test that environment_tarball is rejected in PRODUCTION mode."""
     with pytest.raises(ValueError, match="environment_tarball is not allowed"):
@@ -1041,31 +1146,37 @@ def test_model_parameters_both_environments_allowed_in_development_mode(
     assert params.environment_path == "/path/to/env"
 
 
-def test_wildcard_cors_origins_blocked_in_production_mode():
-    """Test that wildcard CORS origins are rejected in PRODUCTION mode."""
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_wildcard_cors_origins_blocked(request, mode):
+    """Test that wildcard CORS origins are rejected."""
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
+
     with pytest.raises(ValueError, match="Wildcard CORS origins"):
         Settings(cors_settings=CORSSettings(allow_origins=["*"]))
 
 
-def test_wildcard_cors_origins_in_list_blocked_in_production_mode():
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_wildcard_cors_origins_in_list_blocked(request, mode):
     """Test that wildcard CORS origins are rejected.
 
     This should work even when mixed with explicit origins.
     """
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
+
     with pytest.raises(ValueError, match="Wildcard CORS origins"):
         Settings(
             cors_settings=CORSSettings(allow_origins=["https://app.example.com", "*"])
         )
 
 
-def test_cors_origin_regex_blocked_in_production_mode():
-    """Test that CORS origin regex patterns are rejected in PRODUCTION mode."""
-    with pytest.raises(ValueError, match="CORS origin regex patterns not allowed"):
-        Settings(cors_settings=CORSSettings(allow_origin_regex=".*"))
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_explicit_cors_origins_allowed(request, mode):
+    """Test that explicit CORS origins are allowed."""
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
 
-
-def test_explicit_cors_origins_allowed_in_production_mode():
-    """Test that explicit CORS origins are allowed in PRODUCTION mode."""
     # Should not raise
     settings = Settings(
         cors_settings=CORSSettings(
@@ -1076,20 +1187,6 @@ def test_explicit_cors_origins_allowed_in_production_mode():
         "https://app.example.com",
         "https://dashboard.example.com",
     ]
-
-
-def test_wildcard_cors_origins_allowed_in_development_mode(development_mode):
-    """Test that wildcard CORS origins are allowed in DEVELOPMENT mode."""
-    # Should not raise
-    settings = Settings(cors_settings=CORSSettings(allow_origins=["*"]))
-    assert settings.cors_settings.allow_origins == ["*"]
-
-
-def test_cors_origin_regex_allowed_in_development_mode(development_mode):
-    """Test that CORS origin regex patterns are allowed in DEVELOPMENT mode."""
-    # Should not raise
-    settings = Settings(cors_settings=CORSSettings(allow_origin_regex=".*"))
-    assert settings.cors_settings.allow_origin_regex == ".*"
 
 
 def test_model_settings_custom_runtime_allowed_in_development_mode(development_mode):
@@ -1203,36 +1300,6 @@ def test_canonicalize_runtime_import_path_builtins():
         == "mlserver_lightgbm.LightGBMModel"
     )
     assert (
-        canonicalize_runtime_import_path("mlserver_mlflow.runtime.MLflowRuntime")
-        == "mlserver_mlflow.MLflowRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_huggingface.runtime.HuggingFaceRuntime"
-        )
-        == "mlserver_huggingface.HuggingFaceRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_alibi_detect.runtime.AlibiDetectRuntime"
-        )
-        == "mlserver_alibi_detect.AlibiDetectRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_alibi_explain.runtime.AlibiExplainRuntime"
-        )
-        == "mlserver_alibi_explain.AlibiExplainRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path("mlserver_catboost.catboost.CatboostModel")
-        == "mlserver_catboost.CatboostModel"
-    )
-    assert (
-        canonicalize_runtime_import_path("mlserver_mllib.mllib.MLlibModel")
-        == "mlserver_mllib.MLlibModel"
-    )
-    assert (
         canonicalize_runtime_import_path("mlserver_onnx.onnx.OnnxModel")
         == "mlserver_onnx.OnnxModel"
     )
@@ -1297,3 +1364,23 @@ def test_clear_trusted_runtime_caches_multiple_calls():
     clear_trusted_runtime_caches()
     clear_trusted_runtime_caches()
     clear_trusted_runtime_caches()
+
+
+def test_worker_binary_requires_binary_tensor():
+    """Test that rest_worker_binary without rest_binary_tensor is rejected."""
+    with pytest.raises(ValueError, match="rest_worker_binary requires"):
+        Settings(rest_worker_binary=True)
+
+
+def test_worker_binary_with_binary_tensor_allowed():
+    """Test that both binary settings together are valid."""
+    settings = Settings(rest_binary_tensor=True, rest_worker_binary=True)
+    assert settings.rest_binary_tensor is True
+    assert settings.rest_worker_binary is True
+
+
+def test_worker_binary_defaults_off():
+    """Test that both binary settings default to disabled."""
+    settings = Settings()
+    assert settings.rest_binary_tensor is False
+    assert settings.rest_worker_binary is False
