@@ -30,15 +30,8 @@ For example, the following enables all four options with two worker processes:
 }
 ```
 
-Install the optional `zmq` extra before selecting that transport. In a
-Poetry-managed application, use:
-
-```bash
-poetry add "mlserver[zmq]"
-```
-
-From an MLServer source checkout, use `poetry install -E zmq` instead. Then start
-the repository normally:
+PyZMQ ships as a direct dependency of MLServer, so selecting that transport
+needs no extra installation step. Start the repository normally:
 
 ```bash
 poetry run mlserver start .
@@ -147,8 +140,8 @@ when model lookup fails — matching the JSON path's error priority.
 ### ZeroMQ Inference Transport
 
 `parallel_inference_transport="zmq"` uses local ZeroMQ IPC sockets for inference
-requests and replies when parallel inference is enabled. It requires the optional
-PyZMQ dependency provided by the `zmq` extra. Model load/unload messages continue
+requests and replies when parallel inference is enabled. PyZMQ ships as a direct
+dependency of MLServer. Model load/unload messages continue
 to use multiprocessing queues. Pickle serialization and round-robin worker
 selection remain in use; this transport does not provide shared-memory or
 zero-copy dispatch.

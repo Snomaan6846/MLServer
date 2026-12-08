@@ -114,8 +114,6 @@ async def wait_for_entry_or_operation(
 async def test_only_registry_hook_calls_stage_pool_loads(
     settings, sum_model, transport
 ):
-    if transport == "zmq":
-        pytest.importorskip("zmq")
     settings.parallel_inference_transport = transport
     settings.parallel_workers = 1
     pool = InferencePool(settings)
@@ -278,8 +276,6 @@ async def test_abandoned_worker_load_index_reason(
     transport,
     outcome,
 ):
-    if transport == "zmq":
-        pytest.importorskip("zmq")
     settings.parallel_workers = 1
     settings.parallel_inference_transport = transport
     settings.model_operation_timeout = 5 if outcome == "worker-timeout" else 15
@@ -404,8 +400,6 @@ async def test_worker_deadline_forwards_late_runtime_settlement(
     inference_request,
 ):
     """A worker-owned load reports its final result after its deadline."""
-    if transport == "zmq":
-        pytest.importorskip("zmq")
     settings.parallel_workers = 1
     settings.parallel_inference_transport = transport
     # Hold actual runtime preparation beyond the worker deadline. Independently
@@ -656,8 +650,6 @@ async def test_worker_retirement_preserves_unread_load_outcome(
     rejected,
 ):
     """Revocation cannot erase an unread ordinary or deferred runtime result."""
-    if transport == "zmq":
-        pytest.importorskip("zmq")
     settings.parallel_workers = 1
     settings.parallel_inference_transport = transport
     settings.model_operation_timeout = 3 if deferred else 10
