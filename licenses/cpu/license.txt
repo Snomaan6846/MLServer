@@ -1763,7 +1763,7 @@ Apache-2.0
 
 
 mlserver
-1.7.1
+1.7.1+rhaiv.11
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -1969,7 +1969,7 @@ Apache Software License
 
 
 mlserver-lightgbm
-1.7.1
+1.7.1+rhaiv.11
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -2175,7 +2175,7 @@ Apache Software License
 
 
 mlserver-onnx
-1.7.1
+1.7.1+rhaiv.11
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -2381,7 +2381,7 @@ Apache Software License
 
 
 mlserver-sklearn
-1.7.1
+1.7.1+rhaiv.11
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -2587,7 +2587,7 @@ Apache Software License
 
 
 mlserver-xgboost
-1.7.1
+1.7.1+rhaiv.11
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
