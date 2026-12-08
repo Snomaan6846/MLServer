@@ -15,6 +15,7 @@ from .errors import _EXCEPTION_HANDLERS
 
 from ..settings import Settings
 from ..handlers import DataPlane, ModelRepositoryHandlers
+from ..types import InferenceResponse
 from ..tracing import get_tracer_provider
 
 
@@ -57,6 +58,66 @@ def create_app(
     endpoints = Endpoints(data_plane)
     model_repository_endpoints = ModelRepositoryEndpoints(model_repository_handlers)
 
+    infer_endpoint: Callable = endpoints.infer
+    inference_openapi = None
+    if settings.rest_binary_tensor:
+        from .binary_endpoints import BinaryTensorEndpoints
+
+        # JSON bodies keep the rest_worker_json worker path when both
+        # settings are enabled; binary frames always take the binary
+        # endpoint, which routes ordinary JSON requests to json_infer.
+        json_infer = None
+        if settings.rest_worker_json:
+            from .worker import RawEndpoints
+
+            json_infer = RawEndpoints(data_plane).infer
+
+        binary_infer = BinaryTensorEndpoints(
+            data_plane, json_infer=json_infer, worker_binary=settings.rest_worker_binary
+        ).infer
+
+        async def infer_with_binary(
+            request: Request,
+            model_name: str,
+            model_version: str | None = None,
+        ) -> FastAPIResponse:
+            return await binary_infer(request, model_name, model_version)
+
+        infer_endpoint = infer_with_binary
+        inference_openapi = {
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/InferenceRequest"}
+                    },
+                    "application/octet-stream": {
+                        "description": (
+                            "Binary tensor data (KServe v2 binary tensor "
+                            "extension: JSON header + raw tensor bytes, "
+                            "with Inference-Header-Content-Length)"
+                        )
+                    },
+                },
+            },
+        }
+    elif settings.rest_worker_json:
+        from .worker import RawEndpoints
+
+        infer_endpoint = RawEndpoints(data_plane).infer
+        # A Request argument avoids frontend JSON conversion. Preserve the
+        # public body schema even though FastAPI no longer parses it here.
+        inference_openapi = {
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/InferenceRequest"}
+                    }
+                },
+            }
+        }
+
     routes = [
         # Model ready
         APIRoute(
@@ -70,13 +131,17 @@ def create_app(
         # Model infer
         APIRoute(
             "/v2/models/{model_name}/infer",
-            endpoints.infer,
+            infer_endpoint,
             methods=["POST"],
+            response_model=InferenceResponse,
+            openapi_extra=inference_openapi,
         ),
         APIRoute(
             "/v2/models/{model_name}/versions/{model_version}/infer",
-            endpoints.infer,
+            infer_endpoint,
             methods=["POST"],
+            response_model=InferenceResponse,
+            openapi_extra=inference_openapi,
         ),
         # Model generate
         APIRoute(
@@ -215,7 +280,6 @@ def create_app(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_settings.allow_origins,
-            allow_origin_regex=settings.cors_settings.allow_origin_regex,
             allow_credentials=settings.cors_settings.allow_credentials,
             allow_methods=settings.cors_settings.allow_methods,
             allow_headers=settings.cors_settings.allow_headers,

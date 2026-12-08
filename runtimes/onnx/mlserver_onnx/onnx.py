@@ -1,4 +1,11 @@
+"""ONNX serving with optional CUDA execution policies.
+
+Blocking synchronization is shared by sessions on a process/device context:
+https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__DRIVER.html
+"""
+
 import logging
+from typing import Any
 
 import onnx
 import numpy as np
@@ -16,6 +23,8 @@ from mlserver.types import (
 )
 from mlserver.settings import ModelSettings
 from mlserver.utils import get_model_uri
+from .cuda import CudaGraphSession
+from .cuda_sync import configure_blocking_sync, read_device_flags
 from .settings import OnnxSettings, get_onnx_settings
 from .utils import (
     PREDICT_OUTPUT,
@@ -25,6 +34,8 @@ from .utils import (
     _apply_session_config_entries,
     _build_run_options,
     _build_session_options,
+    _cuda_device_id,
+    _cuda_graph_enabled,
     _extract_metadata,
     _get_provider_options,
     _get_providers,
@@ -44,6 +55,7 @@ class OnnxModel(MLModel):
     def __init__(self, settings: ModelSettings):
         super().__init__(settings)
         self._onnx_settings = get_onnx_settings(self.settings)
+        self._cuda_wait_policy: dict[str, Any] | None = None
 
     def _configure_framework_logger(self) -> None:
         """Store ORT log severity for session creation in load().
@@ -93,7 +105,55 @@ class OnnxModel(MLModel):
         session_options = _apply_session_config_entries(
             session_options, self._onnx_settings
         )
-        self._run_options = _build_run_options(self._onnx_settings)
+        cuda_entries = [
+            options
+            for provider, options in zip(providers, provider_options or [])
+            if provider == "CUDAExecutionProvider"
+        ]
+        # ORT uses only the first entry for a repeated execution provider.
+        first_cuda = cuda_entries[0] if cuda_entries else {}
+        requested_graph = {
+            _cuda_graph_enabled(entry["enable_cuda_graph"])
+            for entry in cuda_entries
+            if "enable_cuda_graph" in entry
+        }
+        require_graph = self._onnx_settings.cuda_graph
+        if "cuda_graph" in self._onnx_settings.model_fields_set:
+            requested_graph.add(require_graph)
+        if len(requested_graph) > 1:
+            raise ModelLoadError(
+                "Invalid or conflicting CUDA enable_cuda_graph selections"
+            )
+        cuda_device_id = _cuda_device_id(first_cuda.get("device_id", 0))
+        for entry in cuda_entries[1:]:
+            if (
+                "device_id" in entry
+                and _cuda_device_id(entry["device_id"]) != cuda_device_id
+            ):
+                raise ModelLoadError("Conflicting CUDA device_id selections")
+        if require_graph or self._onnx_settings.cuda_blocking_sync:
+            if providers[0] != "CUDAExecutionProvider":
+                raise ModelLoadError(
+                    "CUDA graph replay and blocking synchronization require "
+                    "CUDAExecutionProvider first"
+                )
+            if True in requested_graph and self._onnx_settings.run_options:
+                raise ModelLoadError(
+                    "cuda_graph does not support configured RunOptions"
+                )
+        if require_graph:
+            # Provider dictionaries may belong to model settings. Copy before
+            # applying CUDA policies so loading does not rewrite model settings.
+            provider_options = [
+                dict(options)
+                for options in (
+                    provider_options
+                    if provider_options is not None
+                    else [{} for _ in providers]
+                )
+            ]
+            provider_options[0]["enable_cuda_graph"] = "1"
+        run_options = _build_run_options(self._onnx_settings)
         logger.debug(
             "ONNX runtime options for model '%s': providers=%s, provider_options=%s, "
             "session_options=%s, run_options=%s",
@@ -101,24 +161,77 @@ class OnnxModel(MLModel):
             providers,
             provider_options,
             session_options,
-            self._run_options,
+            run_options,
         )
 
+        self._cuda_wait_policy = None
         try:
             model = onnx.load(model_uri, load_external_data=True)
             model_bytes = model.SerializeToString()
-            self._model = ort.InferenceSession(
+            wait = (
+                configure_blocking_sync(cuda_device_id)
+                if self._onnx_settings.cuda_blocking_sync
+                else None
+            )
+            session = ort.InferenceSession(
                 model_bytes,
                 sess_options=session_options,
                 providers=providers,
                 provider_options=provider_options,
             )
+            active_providers = session.get_providers()
+            active_cuda = session.get_provider_options().get(
+                "CUDAExecutionProvider", {}
+            )
+            # With CPU fallback, ORT has no effective CUDA options to report.
+            graph = _cuda_graph_enabled(
+                active_cuda.get(
+                    "enable_cuda_graph",
+                    first_cuda.get("enable_cuda_graph", require_graph),
+                )
+            )
+            if requested_graph and graph not in requested_graph:
+                raise ModelLoadError(
+                    "Invalid or conflicting CUDA enable_cuda_graph selections"
+                )
+            if wait is not None:
+                if (
+                    not active_providers
+                    or active_providers[0] != "CUDAExecutionProvider"
+                ):
+                    raise ModelLoadError(
+                        "CUDA blocking synchronization requires an active CUDA provider"
+                    )
+                if str(active_cuda.get("device_id")) != str(cuda_device_id):
+                    raise ModelLoadError("CUDA session uses a different device")
+                self._cuda_wait_policy = {
+                    **wait,
+                    "after_session_flags": read_device_flags(
+                        wait["library"], cuda_device_id
+                    ),
+                }
+                logger.debug(
+                    "CUDA wait policy for model '%s': %s",
+                    self.name,
+                    self._cuda_wait_policy,
+                )
+            # A provider-only graph request can still resolve to a CPU session.
+            replay = require_graph or (
+                graph and "CUDAExecutionProvider" in active_providers
+            )
+            if replay and self._onnx_settings.run_options:
+                raise ModelLoadError(
+                    "cuda_graph does not support configured RunOptions"
+                )
+            self._model = (
+                CudaGraphSession(session, cuda_device_id) if replay else session
+            )
+            self._run_options = None if replay else run_options
         except Exception as exc:
             raise ModelLoadError(
                 f"Failed to load ONNX model from '{model_uri}': {exc}"
             ) from exc
 
-        active_providers = self._model.get_providers()
         logger.info(
             "ONNX model '%s' loaded with execution providers: %s",
             self.name,
@@ -279,9 +392,12 @@ class OnnxModel(MLModel):
 
     async def unload(self) -> bool:
         """Release the loaded model and clear runtime state."""
-        if getattr(self, "_model", None):
-            del self._model
+        # The graph session is the sole owner of its binding and device buffers;
+        # dropping it releases them together with the underlying ORT session.
         self._model = None
+        # Only drop our receipt. Resetting context flags could change the wait
+        # policy of other models still using the same process/device context.
+        self._cuda_wait_policy = None
         self._onnx_settings = None
         self._input_names = []
         self._output_names = []
