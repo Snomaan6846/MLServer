@@ -16,6 +16,7 @@ root of the model repository. They can also be set with environment variables.
 | `rest_worker_json` | `false` | `MLSERVER_REST_WORKER_JSON` |
 | `rest_binary_tensor` | `false` | `MLSERVER_REST_BINARY_TENSOR` |
 | `rest_worker_binary` | `false` | `MLSERVER_REST_WORKER_BINARY` |
+| `rest_json_compact_floats` | `false` | `MLSERVER_REST_JSON_COMPACT_FLOATS` |
 | `parallel_inference_transport` | `"queue"` | `MLSERVER_PARALLEL_INFERENCE_TRANSPORT` |
 
 For example, the following sets two inference workers per pool, enables raw FP32
@@ -106,6 +107,38 @@ appended after a JSON footer carrying a `binary_data_size` parameter per
 binary output. Outputs that negotiate JSON keep inline data, so a request
 can mix both. Malformed binary frames return `400` responses.
 
+An output whose values cannot be represented under its declared
+datatype returns a structured `500` instead of silently packing
+corrupted bytes: integers outside the declared range, integers not
+exactly representable under a float declaration (including finite
+values beyond the destination float's range, which would overflow
+to an infinity), and BOOL values other than 0/1 — but only from
+sources WIDER than BOOL's one-byte storage (an `int8` array
+containing `2` packs byte `2`, matching the converting cast of
+previous releases). Float sources under integer declarations follow
+the `astype` contract of previous releases (an FP64 `1.5` under
+INT32 packs as `1`). Previous releases silently truncated,
+wrapped or coerced the refused classes. An output that negotiates inline JSON
+is unaffected — it receives the lossless values, exactly as before.
+Note the transport difference: the gRPC raw path canonicalises
+non-zero BOOL bytes to 1, where the binary REST path refuses them.
+
+The exactness check is scoped to ndarray outputs whose source dtype
+is wider than the declared datatype. Two cases keep the previous
+releases' converting cast and pack silently: same-width cross-kind
+conversions (a `float32` value under an `INT32` declaration packs as
+its truncated integer) and list-backed (non-ndarray) roots.
+
+Masked-array entries follow their own rule: a masked entry never
+packs a byte that misrepresents it as valid data. Floating
+destinations pack NaN (the same missing-signal a JSON `null` input
+and the gRPC raw path produce). Integer and BOOL destinations have
+no faithful byte — the output falls back to inline JSON, where the
+masked entry renders as `null` (exactly what the plain-JSON response
+serves). Previous releases wrote the array's internal fill value on
+the wire (`1e20` for floats and `999999` for integers —
+plausible-looking valid data — and a non-0/1 byte for BOOL).
+
 Enable this only when the input codecs of models receiving binary requests
 accept NumPy-backed tensor data, such as the ONNX runtime's default NumPy
 codec — the same compatibility consideration as raw FP32 gRPC inputs.
@@ -152,6 +185,32 @@ The JSON and gRPC conversion options work with either transport. Compare
 `"queue"` and `"zmq"` at representative loads, including low concurrency. To
 return to the default transport, set `parallel_inference_transport` to
 `"queue"` and restart.
+
+### Compact FP32 JSON Responses
+
+`rest_json_compact_floats=true` renders FP32 tensor data on REST JSON
+responses with the shortest float32 round-trip text instead of the
+default widened float64 form — roughly 45–50% smaller response text on
+representative FP32 tensors, and slightly faster to serialize.
+
+This is a **wire-visible change**: the JSON text differs from the default
+rendering, while the parsed float32 values are identical. Enable it only
+when consumers convert parsed values to float32 before comparison (or
+accept the precision difference): ordinary float64 parses of the two
+forms differ — `0.1` and `0.10000000149011612` are unequal as float64
+even though both round to the same float32. The compact form applies to
+NumPy-backed FP32 tensor data — the form codec-encoded outputs carry;
+FP32 data supplied as plain Python lists keeps the widened text. A
+masked FP32 array serializes to a list (masked entries render as
+`null` on the wire), so it falls under the list-backed scope: it keeps
+the widened text. The
+setting applies to both the endpoint and the worker serializer paths;
+JSON-mode parameter dumps (datetimes, decimals, durations) are unaffected.
+
+When adaptive batching is enabled, mixed compact/non-compact requests in
+the same batch each receive their expected rendering — the coordinator
+preserves the FP32 buffer when any co-batched request needs it.
+
 
 ## ONNX CUDA Settings
 

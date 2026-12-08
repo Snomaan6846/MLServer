@@ -5,6 +5,7 @@ import inspect
 import urllib.parse
 from contextvars import ContextVar, copy_context
 
+
 from asyncio import Task
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, ParamSpec, TypeVar
@@ -267,3 +268,31 @@ def with_operation_lock(
         return wrapped
 
     return decorate
+
+
+class ThrottledWarning:
+    """Log a warning at most once per time window; count the
+    suppressed occurrences and append them to the next emission.
+
+    Each module creates its own instance (own window, own logger,
+    own message) — the throttle state is per-concern, never shared
+    across unrelated warnings.
+    """
+
+    def __init__(self, window_seconds: float) -> None:
+        self._window = window_seconds
+        self._last_emitted: float | None = None
+        self.suppressed = 0
+
+    def warn(self, message: str, *args: Any) -> None:
+        """Emit the warning if the window has elapsed, else suppress."""
+        import time
+
+        now = time.monotonic()
+        if self._last_emitted is not None and now - self._last_emitted < self._window:
+            self.suppressed += 1
+            return
+        suffix = f" (+{self.suppressed} suppressed)" if self.suppressed else ""
+        self.suppressed = 0
+        self._last_emitted = now
+        logger.warning(message + suffix, *args)

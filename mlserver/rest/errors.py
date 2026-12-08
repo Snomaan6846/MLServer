@@ -40,30 +40,26 @@ async def handle_request_validation_error(
     try:
         detail = {"detail": jsonable_encoder(exc.errors())}
     except Exception:
-        # The encoder itself can raise (a pydantic error context with a
-        # type FastAPI has no encoder for): the handler must not fail,
-        # or a client-triggerable validation error becomes a 500. The
-        # degraded body is a generic record — never str(exc), whose
-        # content is framework-version-dependent and could carry
-        # server-internal details to the client.
+        # The encoder itself can raise (a pydantic error context with a type FastAPI has
+        # no encoder for): the handler must not fail, or a client-triggerable validation
+        # error becomes a 500. The degraded body is a generic record — never str(exc),
+        # whose content is framework-version-dependent and could carry server-internal
+        # details to the client.
         return JSONResponse(status_code=422, content=_generic_validation_detail())
     try:
         return Response(status_code=422, content=detail)
     except Exception:
-        # orjson rejects values stdlib json accepts — pydantic's
-        # validation errors echo the offending input, and an integer
-        # above the 64-bit range makes the orjson render raise. The
-        # fallback keeps the same body structure and status instead of
-        # failing the handler itself (a 500 for a client-triggerable
-        # validation error).
+        # orjson rejects values stdlib json accepts — pydantic's validation errors echo
+        # the offending input, and an integer above the 64-bit range makes the orjson
+        # render raise. The fallback keeps the same body structure and status instead of
+        # failing the handler itself (a 500 for a client-triggerable validation error).
         try:
             return JSONResponse(status_code=422, content=detail)
         except Exception:
             # The stdlib fallback rejects values orjson accepts:
-            # json.dumps(allow_nan=False) raises on a NaN riding next
-            # to the oversized integer. Degrade to the generic record
-            # — the handler must never fail for a client-triggerable
-            # validation error.
+            # json.dumps(allow_nan=False) raises on a NaN riding next to the oversized
+            # integer. Degrade to the generic record — the handler must never fail for a
+            # client-triggerable validation error.
             return JSONResponse(status_code=422, content=_generic_validation_detail())
 
 

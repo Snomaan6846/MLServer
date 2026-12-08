@@ -162,3 +162,37 @@ def test_encode_input(decoded, use_bytes, expected):
     assert request_input.data == response_output.data
     assert response_output.datatype == request_input.datatype
     assert request_input.parameters.content_type == StringCodec.ContentType
+
+
+def test_decode_input_logical_elements_ndarray_root():
+    """The binary parser stores BYTES elements the Unicode path would
+    damage (trailing NULs, non-UTF-8 bytes) as an object-dtype array
+    flagged with the logical-elements sentinel. The codec decodes the
+    ELEMENTS: as_list treats the array as a single element, and
+    decode_str's fallback silently rendered it as "" (data loss). A
+    plain ndarray root WITHOUT the sentinel keeps the single-element
+    behaviour, unchanged from the base."""
+    import numpy as np
+
+    from mlserver.codecs.numpy import LOGICAL_BYTES_ELEMENTS, LOGICAL_BYTES_SENTINEL
+    from mlserver.types import TensorData
+
+    sentinel_input = RequestInput(
+        name="foo",
+        datatype="BYTES",
+        shape=[1, 2],
+        data=TensorData(root=np.array([b"ab", b"cd\x00"], dtype=object)),
+        parameters=Parameters(**{LOGICAL_BYTES_ELEMENTS: LOGICAL_BYTES_SENTINEL}),
+    )
+    assert StringCodec.decode_input(sentinel_input) == ["ab", "cd\x00"]
+
+    # Without the sentinel: the base behaviour — the array is ONE
+    # element (decode_str's fallback renders it as ""), so a
+    # hand-built array root is not silently reinterpreted.
+    plain_input = RequestInput(
+        name="foo",
+        datatype="BYTES",
+        shape=[1, 2],
+        data=TensorData(root=np.array([b"ab", b"cd\x00"], dtype=object)),
+    )
+    assert StringCodec.decode_input(plain_input) == [""]

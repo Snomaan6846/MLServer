@@ -1,6 +1,8 @@
 from typing import Any
 from collections.abc import Mapping
 
+import numpy as np
+
 from ..types import Datatype
 
 from . import dataplane_pb2 as pb
@@ -414,6 +416,18 @@ class InferTensorContentsConverter:
         if datatype == Datatype.FP16:
             raise InferenceError("FP16 tensor contents must use raw contents")
         field = _FIELDS[datatype]
+        data = getattr(type_object, "root", type_object)
+        if type(data) is np.ndarray and not isinstance(data, np.ma.MaskedArray):
+            # Hand protobuf a Python list: it accepts NumPy scalars but
+            # iterates them far slower; NaN serialises natively. EXACT
+            # base class only: a custom subclass's __iter__ may yield
+            # different values than its base storage — reshape(-1).tolist()
+            # reads the storage, the declared root's iteration path
+            # preserves the override (matching raw gRPC). Masked arrays
+            # are EXCLUDED for the same reason: the wrapper iteration
+            # preserves the masked scalar whose floating conversion
+            # produces NaN (the legacy behavior).
+            return {field: data.reshape(-1).tolist()}
         return {field: type_object}
 
 

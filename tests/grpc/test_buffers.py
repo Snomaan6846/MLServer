@@ -395,14 +395,16 @@ def test_restore_lists_preserves_metadata_and_nonarray_identity() -> None:
 
 
 @pytest.mark.parametrize("grpc_raw_input_buffers", [False, True])
-@pytest.mark.parametrize("batching", [(0, 0.0), (2, 0.0), (0, 0.01)])
+@pytest.mark.parametrize("batching", [(0, 0.0), (2, 0.0), (0, 0.01), (2, 0.01)])
 def test_dataplane_restores_array_inputs_before_list_batching(
     data_plane: DataPlane, grpc_raw_input_buffers: bool, batching: tuple[int, float]
 ) -> None:
     # Array-backed inputs (from any transport: gRPC raw buffers, REST
     # binary tensors) are restored to the public list representation
-    # whenever they meet list-based batching, independently of which
-    # transport produced them — the batcher can only merge lists.
+    # only when a batcher will actually merge them — load_batching's
+    # install condition (max_batch_size > 1 AND max_batch_time > 0).
+    # The gate matches it exactly: without a batcher the restore would
+    # pay a tolist() per request with nothing to merge into.
     # Unbatched models keep the compact representation.
     data_plane._settings.grpc_raw_input_buffers = grpc_raw_input_buffers
     model = Mock(spec=MLModel)
@@ -414,7 +416,8 @@ def test_dataplane_restores_array_inputs_before_list_batching(
     )
     payload = convert_request(request())
     compact_data = payload.inputs[0].data
-    expected_type = list if any(batching) else np.ndarray
+    batcher_installed = batching[0] > 1 and batching[1] > 0
+    expected_type = list if batcher_installed else np.ndarray
 
     def inspect_at_middleware(value: InferenceRequest, settings: ModelSettings) -> None:
         assert value is payload and settings is model.settings

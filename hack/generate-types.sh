@@ -24,6 +24,15 @@ _generatePB() {
 
 _generatePydantic() {
   local apiName=$1
+  local extraImports=""
+
+  # Only the dataplane target has the TensorData RootModel (type hint
+  # contains "Any") that uses field_validator and model_serializer.
+  # The model_repository target doesn't need them — adding them would
+  # produce unused imports there and leave a lint-generate diff.
+  if [[ "$apiName" == "dataplane" ]]; then
+    extraImports="--additional-imports pydantic.field_validator,pydantic.model_serializer"
+  fi
 
   datamodel-codegen \
     --input "${ROOT_FOLDER}/openapi/$apiName.yaml" \
@@ -36,7 +45,8 @@ _generatePydantic() {
     --target-python-version 3.11 \
     --use-standard-collections \
     --use-union-operator \
-    --disable-future-imports
+    --disable-future-imports \
+    $extraImports
 }
 
 # The repository RPCs are defined in dataplane.proto. The model_repository

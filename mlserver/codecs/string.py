@@ -1,5 +1,7 @@
 from typing import Any
 
+import numpy as np
+
 from ..types import RequestInput, ResponseOutput, Parameters
 
 from .utils import SingleInputRequestCodec, InputOrOutput
@@ -29,6 +31,17 @@ def decode_str(encoded: ListElement, str_codec=_DefaultStrCodec) -> str:
 
 
 def _decode_input_or_output(input_or_output: InputOrOutput) -> list[str]:
+    from .numpy import _has_logical_elements
+
+    if _has_logical_elements(input_or_output):
+        # The binary parser stores BYTES elements the Unicode path would damage
+        # (trailing NULs, non-UTF-8 bytes) as an object-dtype array flagged with the
+        # logical-elements sentinel. as_list treats that ARRAY as a single element
+        # (decode_str's fallback renders it as ""), losing every element — decode the
+        # elements individually instead.
+        packed = input_or_output.data.root
+        if isinstance(packed, np.ndarray):
+            return [decode_str(elem) for elem in packed.reshape(-1).tolist()]
     packed = input_or_output.data.root
     unpacked = map(decode_str, as_list(packed))
     return list(unpacked)

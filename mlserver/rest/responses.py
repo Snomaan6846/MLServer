@@ -28,5 +28,11 @@ class ServerSentEvent:
         self.data = data
 
     def encode(self) -> bytes:
+        # Python-mode dump (the SSE contract: the ndarray roots go through the
+        # public dump, which listifies them as element lists). The encoder runs
+        # WITHOUT the native NumPy option on this surface: any ndarray the
+        # dump retains — tensor roots or model metadata — materialises as
+        # its element list through the default handler, never a native Rust
+        # slice over an unchecked buffer.
         as_dict = self.data.model_dump()
         return self._pre + encode_to_json_bytes(as_dict) + self._sep

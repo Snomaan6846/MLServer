@@ -132,10 +132,17 @@ class BinaryTensorEndpoints:
         data_plane: DataPlane,
         json_infer: Optional[JsonInfer] = None,
         worker_binary: bool = False,
+        compact_floats: bool | None = None,
     ):
         self._data_plane = data_plane
         self._json_infer = json_infer
         self._worker_binary = worker_binary
+        # The dispatching app's compact-floats opt-in, forwarded to
+        # the worker on the binary dispatch path — the worker renders
+        # inline-JSON outputs for binary requests, so it must honour
+        # THIS app's setting (None: not specified — the worker keeps
+        # its process default).
+        self._compact_floats = compact_floats
 
     async def infer(
         self,
@@ -295,6 +302,11 @@ class BinaryTensorEndpoints:
                     model_version=model.version,
                     method_name=RAW_INFER_METHOD,
                     method_args=[body, headers],
+                    method_kwargs=(
+                        {"compact_floats": self._compact_floats}
+                        if self._compact_floats is not None
+                        else {}
+                    ),
                 )
                 try:
                     response = await model._dispatcher.dispatch_request(message)
@@ -369,9 +381,17 @@ class BinaryTensorEndpoints:
         }
 
         if wants_binary:
-            body, header_length = encode_binary_response(
-                inference_response, default_binary, per_output
-            )
+            try:
+                body, header_length = encode_binary_response(
+                    inference_response, default_binary, per_output
+                )
+            except BinaryTensorError as error:
+                # A model output that cannot be represented under its declared datatype
+                # is a model error, not a client error: surface it as a structured 500
+                # instead of silently downgrading the negotiated binary output to inline
+                # JSON whose values no longer match the declaration (protocol-invalid
+                # for binary clients reading typed chunks).
+                raise HTTPException(status_code=500, detail=error.detail)
             response_headers["Inference-Header-Content-Length"] = str(header_length)
             return FastAPIResponse(
                 content=body,

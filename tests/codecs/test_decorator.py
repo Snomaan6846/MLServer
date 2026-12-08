@@ -152,7 +152,7 @@ def test_decode_request_not_found(
                     name="output-0",
                     datatype="INT64",
                     shape=[1, 1],
-                    data=[2],
+                    data=np.array([2]),
                     parameters=Parameters(content_type=NumpyCodec.ContentType),
                 )
             ],
@@ -178,7 +178,7 @@ def test_decode_request_not_found(
                     name="output-0",
                     datatype="INT64",
                     shape=[1, 1],
-                    data=[2],
+                    data=np.array([2]),
                     parameters=Parameters(content_type=NumpyCodec.ContentType),
                 ),
                 ResponseOutput(
@@ -205,7 +205,7 @@ def test_decode_request_not_found(
                     name="output-1",
                     datatype="INT64",
                     shape=[1, 1],
-                    data=[2],
+                    data=np.array([2]),
                     parameters=Parameters(content_type=NumpyCodec.ContentType),
                 ),
             ],
@@ -253,7 +253,7 @@ def test_decode_request_not_found(
                     name="output-0",
                     datatype="INT64",
                     shape=[1, 1],
-                    data=[3],
+                    data=np.array([3]),
                     parameters=Parameters(content_type=NumpyCodec.ContentType),
                 ),
                 ResponseOutput(name="a", datatype="INT64", shape=[1, 1], data=[2]),
@@ -278,7 +278,43 @@ def test_encode_response(
     response = signature_codec.encode_response(model_name="foo", payload=output_values)
 
     assert response.model_name == "foo"
-    assert response.outputs == expected_outputs
+    assert len(response.outputs) == len(expected_outputs)
+    for actual, expected in zip(response.outputs, expected_outputs):
+        assert actual.name == expected.name
+        assert actual.datatype == expected.datatype
+        assert actual.shape == expected.shape
+        assert actual.parameters == expected.parameters
+        if isinstance(actual.data.root, np.ndarray) or isinstance(
+            expected.data.root, np.ndarray
+        ):
+            # NumpyCodec outputs keep their NumPy representation:
+            # require the ndarray TYPE and dtype, not just value
+            # equality (a list [3] compares equal to array([3])) — for
+            # outputs ABOVE the small-tensor threshold, where the wire
+            # root is the native representation
+            from mlserver.codecs.numpy import _WIRE_SMALL_TENSOR_BYTES
+
+            expected_root = expected.data.root
+            assert isinstance(expected_root, np.ndarray)
+            actual_root = actual.data.root
+            if expected_root.nbytes > _WIRE_SMALL_TENSOR_BYTES:
+                assert isinstance(actual_root, np.ndarray), (
+                    f"NumpyCodec output must be an ndarray above the "
+                    f"small-tensor threshold, got {type(actual_root).__name__}"
+                )
+                assert actual_root.dtype == expected_root.dtype, (
+                    f"dtype mismatch: {actual_root.dtype} != " f"{expected_root.dtype}"
+                )
+                np.testing.assert_array_equal(actual_root, expected_root)
+            else:
+                # At or below it the root is the plain element list with
+                # the SAME values (the pre-ndarray representation)
+                assert not isinstance(actual_root, np.ndarray)
+                np.testing.assert_array_equal(
+                    np.asarray(actual_root), expected_root.reshape(-1)
+                )
+        else:
+            assert actual.data.root == expected.data.root
 
 
 @pytest.mark.parametrize(

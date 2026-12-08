@@ -218,14 +218,22 @@ payloads under some conditions.
 
 In order to send / receive NaN values, you must ensure that:
 
-- You are using the `REST` interface.
 - The input / output entry containing NaN values uses either the `FP16`, `FP32`
   or `FP64` datatypes.
 - You are either using the [Pandas codec](#pandas-dataframe) or the [Numpy
   codec](#numpy-array).
 
-Assuming those conditions are satisfied, any `null` value within your tensor
-payload will be converted to NaN.
+Assuming those conditions are satisfied, NaN values are supported on every
+interface when the model output originates from the NumPy codec: on the
+REST JSON interface, any `null` value within your tensor payload will be
+converted to NaN, while the gRPC and binary interfaces carry
+IEEE NaN values natively for both list-backed and ndarray-backed outputs.
+
+**Pandas codec exception:** models using the Pandas codec may emit `null`
+for NaN values in the tensor data. Raw gRPC and binary REST handle `null`
+correctly; the *typed* gRPC interface's protobuf field rejects `None`.
+Use REST JSON, raw gRPC, or binary REST for reliable NaN delivery with
+Pandas-backed models.
 
 For example, if you take the following Numpy array:
 

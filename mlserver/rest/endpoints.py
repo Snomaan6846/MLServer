@@ -22,7 +22,11 @@ from ..utils import insert_headers, extract_headers
 
 from .responses import ServerSentEvent
 from .openapi import get_openapi_schema, get_model_schema_uri, get_model_schema
-from .utils import to_status_code
+from .utils import (
+    _RESPONSE_ADAPTER,
+    encode_inference_response_bytes,
+    to_status_code,
+)
 
 
 class Endpoints:
@@ -97,24 +101,71 @@ class Endpoints:
     async def infer(
         self,
         raw_request: Request,
-        raw_response: Response,
         payload: InferenceRequest,
         model_name: str,
         model_version: str | None = None,
-    ) -> InferenceResponse:
-
+    ) -> Response:
+        # Pre-encoded response (the unary fast path): FastAPI skips response_model
+        # serialization for pre-built Response returns, so the python-mode model_dump
+        # runs — the ndarray root flows to orjson's OPT_SERIALIZE_NUMPY and renders
+        # straight from the buffer (no tolist, no object-tree walk; byte-identical
+        # output pinned by the wire-identity suite). CloudEvents response headers
+        # (extract_headers) move onto the returned Response — the injected raw_response
+        # is ignored when a Response is returned, so its headers would be lost
+        # otherwise.
         request_headers = dict(raw_request.headers)
         insert_headers(payload, request_headers)
 
         inference_response = await self._data_plane.infer(
             payload, model_name, model_version
         )
-        response_headers = extract_headers(inference_response)
 
+        # The route previously declared response_model=InferenceResponse, so FastAPI
+        # validated (and coerced) the model's output before rendering — a duck-typed
+        # response became a valid InferenceResponse. Returning a Response object makes
+        # FastAPI skip that validation, so it is applied explicitly — the SAME call the
+        # worker JSON path makes (the asymmetry served 200 on one path, 500 on the
+        # other). Exact-class instances pass through unvalidated (pydantic's
+        # revalidate_instances='never' default): the happy path is O(1). Binary and
+        # stream paths stay unvalidated, matching the pre-change behavior.
+        # Exact-class instances are returned unvalidated by pydantic
+        # (revalidate_instances='never'): the call is a schema dispatch with
+        # no work behind it — skip it for the codec-produced happy path and
+        # keep the validation for duck-typed responses only.
+        checked = (
+            inference_response
+            if type(inference_response) is InferenceResponse
+            else _RESPONSE_ADAPTER.validate_python(
+                inference_response, from_attributes=True
+            )
+        )
+
+        # Extract (and clear) the transport headers BEFORE serialization:
+        # extract_headers mutates parameters.headers to None, so serializing first would
+        # leak every request header (x-*, Ce-*) into the response body — the ordering
+        # the response-model validation path guaranteed implicitly.
+        response_headers = extract_headers(checked)
+
+        # The transport owns the framing headers (the same filter the binary endpoint
+        # applies): a model-supplied content-type must not relabel the JSON body, and
+        # content-length must stay the generated one. CloudEvents and other application
+        # headers pass through.
+        response_headers = {
+            key: value
+            for key, value in (response_headers or {}).items()
+            if str(key).lower()
+            not in ("content-type", "content-length", "inference-header-content-length")
+        }
+
+        # One serializer for the frontend and the worker (see
+        # utils.encode_inference_response_bytes): native tensor encoding with the
+        # metadata's JSON-mode scalar conversion.
+        content = encode_inference_response_bytes(checked)
+        response = Response(content=content, media_type="application/json")
         if response_headers:
-            raw_response.headers.update(response_headers)
+            response.headers.update(response_headers)
 
-        return inference_response
+        return response
 
     async def infer_stream(
         self,

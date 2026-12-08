@@ -384,6 +384,18 @@ class Settings(BaseSettings):
     parallel_workers_timeout: int = 5
     """Grace timeout to wait until the workers shut down when stopping MLServer."""
 
+    rest_json_compact_floats: bool = False
+    """Opt-in: render FP32 tensor data on REST JSON with the shortest
+    float32 round-trip representation instead of the widened float64
+    text. Responses become roughly 40-45% smaller (and slightly faster to
+    serialize) with identical float32 VALUES, but the JSON text
+    differs from the default widened form — enable only if consumers
+    convert parsed tensor values to float32 before comparison (or
+    use an appropriate numerical tolerance), since ordinary JSON
+    parsers using binary64 produce unequal values for e.g. FP32 0.1.
+    Default False keeps the wire byte-identical to the list-based
+    pipeline."""
+
     model_operation_timeout: float = Field(
         default=DEFAULT_MODEL_OPERATION_TIMEOUT, gt=0
     )

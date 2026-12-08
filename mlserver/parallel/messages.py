@@ -28,6 +28,12 @@ class ModelRequestMessage(Message):
     method_name: str
     method_args: list[Any] = []
     method_kwargs: dict[str, Any] = {}
+    # The frontend's compact_floats setting — travels through the
+    # envelope so the worker's codec (the compact-mode size gate) reads it. A
+    # dedicated field, not a kwarg key: method_kwargs flows verbatim
+    # to the model's method, and a custom method declaring an argument
+    # with this name would have its value stripped if piggy-backed.
+    compact_floats: bool | None = None
 
 
 class ModelResponseMessage(Message):

@@ -145,6 +145,12 @@ class Worker(Process):
         return self.__executor
 
     def run(self):
+        # The compact-FP32 opt-in must match the serving processes:
+        # workers can end up serialising responses themselves.
+        from ..codecs.json import set_json_compact_floats
+
+        set_json_compact_floats(self._settings.rest_json_compact_floats)
+
         ctx = nullcontext()
         if self._env:
             ctx = self._env
@@ -278,40 +284,58 @@ class Worker(Process):
             )
 
             method = getattr(model, request.method_name)
-            with model_context(model.settings):
-                if (
-                    _execution_logger.isEnabledFor(logging.DEBUG)
-                    and request.method_name == "predict"
-                    and request.method_args
-                    and isinstance(request.method_args[0], InferenceRequest)
-                ):
-                    identity = {
-                        "message": request.id,
-                        "request": request.method_args[0].id,
-                        "model": model.name,
-                        "version": model.version,
-                        "pid": os.getpid(),
-                    }
+            # The frontend's compact_floats state travels through a
+            # dedicated field on the envelope — read it here (never
+            # from method_kwargs, which flows verbatim to the model
+            # method) and scope the ContextVar around the prediction
+            # so the codec's compact size gate sees it.
+            _compact_token = None
+            if request.compact_floats is not None:
+                from ..codecs.json import _CompactFloatsFlag
 
-                    def observe(event: str) -> None:
-                        _execution_logger.debug(
-                            "worker_execution %s",
-                            json.dumps(dict(identity, event=event, ns=monotonic_ns())),
-                        )
+                _compact_token = _CompactFloatsFlag._override.set(
+                    request.compact_floats
+                )
+            try:
+                with model_context(model.settings):
+                    if (
+                        _execution_logger.isEnabledFor(logging.DEBUG)
+                        and request.method_name == "predict"
+                        and request.method_args
+                        and isinstance(request.method_args[0], InferenceRequest)
+                    ):
+                        identity = {
+                            "message": request.id,
+                            "request": request.method_args[0].id,
+                            "model": model.name,
+                            "version": model.version,
+                            "pid": os.getpid(),
+                        }
 
-                    observe("started")
-                    try:
+                        def observe(event: str) -> None:
+                            _execution_logger.debug(
+                                "worker_execution %s",
+                                json.dumps(
+                                    dict(identity, event=event, ns=monotonic_ns())
+                                ),
+                            )
+
+                        observe("started")
+                        try:
+                            return_value = await method(
+                                *request.method_args, **request.method_kwargs
+                            )
+                        except BaseException:
+                            observe("raised")
+                            raise
+                        observe("returned")
+                    else:
                         return_value = await method(
                             *request.method_args, **request.method_kwargs
                         )
-                    except BaseException:
-                        observe("raised")
-                        raise
-                    observe("returned")
-                else:
-                    return_value = await method(
-                        *request.method_args, **request.method_kwargs
-                    )
+            finally:
+                if _compact_token is not None:
+                    _CompactFloatsFlag._override.reset(_compact_token)
             return ModelResponseMessage(id=request.id, return_value=return_value)
         except (Exception, CancelledError) as e:
             logger.exception(

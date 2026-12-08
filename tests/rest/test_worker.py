@@ -388,6 +388,69 @@ async def test_batching_model_retains_frontend_dataplane_entrypoint(
     assert infer.call_args.args[0].inputs == inference_request.inputs
 
 
+async def test_fallback_render_honours_dispatching_apps_compact_floats(
+    data_plane: DataPlane,
+    sum_model: MLModel,
+    inference_request: InferenceRequest,
+    inference_response: InferenceResponse,
+    mocker: MockerFixture,
+):
+    """The fallback branch (batched models, unpooled servers) render with
+    the DISPATCHING APP's compact setting: an app whose setting differs
+    from the process default renders with its own setting, not the
+    process's — the documented per-app contract of this class."""
+    import numpy as np
+
+    from mlserver.codecs.json import _CompactFloatsFlag
+    from mlserver.codecs.numpy import NumpyCodec
+
+    model = parallel(sum_model)
+    setattr(model.settings, "max_batch_size", 1)
+    mocker.patch.object(data_plane._model_registry, "get_model", return_value=model)
+
+    def _fp32_response() -> InferenceResponse:
+        return InferenceResponse(
+            model_name=sum_model.name,
+            outputs=[
+                NumpyCodec.encode_output(
+                    name="o", payload=np.array([5.1], dtype=np.float32)
+                )
+            ],
+        )
+
+    # Each era's batch prediction encodes under its own request scope
+    # (the codec's size gate reads the same context in production).
+    token = _CompactFloatsFlag._override.set(True)
+    try:
+        compact_prediction = _fp32_response()
+    finally:
+        _CompactFloatsFlag._override.reset(token)
+    plain_prediction = _fp32_response()
+
+    body = inference_request.model_dump_json().encode()
+
+    # App with compact enabled: the fallback renders the short FP32 text
+    infer = mocker.patch.object(data_plane, "infer", return_value=compact_prediction)
+    endpoints_on = raw.RawEndpoints(data_plane, compact_floats=True)
+    response_on = await endpoints_on.infer(request(body), model.name, model.version)
+    assert (
+        b"[5.1]" in response_on.body
+    ), f"compact app must render short FP32 text, got: {response_on.body!r}"
+    assert b"5.099999904632568" not in response_on.body
+    infer.assert_awaited_once()
+
+    # App with compact disabled: the fallback renders the widened text
+    infer_plain = mocker.patch.object(
+        data_plane, "infer", return_value=plain_prediction
+    )
+    endpoints_off = raw.RawEndpoints(data_plane, compact_floats=False)
+    response_off = await endpoints_off.infer(request(body), model.name, model.version)
+    assert (
+        b"5.099999904632568" in response_off.body
+    ), f"default app must render widened FP32 text, got: {response_off.body!r}"
+    infer_plain.assert_awaited_once()
+
+
 async def test_frontend_checks_readiness_before_dispatch(
     data_plane: DataPlane,
     sum_model: MLModel,
@@ -583,3 +646,191 @@ async def test_worker_reports_conversion_time_when_inference_or_encoding_fails(
     assert getattr(restored.exception, "_rest_inference_succeeded") == (
         phase == "encode"
     )
+
+
+async def test_worker_render_honours_dispatching_apps_compact_floats(
+    settings: Settings,
+    model_registry: MultiModelRegistry,
+    sum_model: MLModel,
+    inference_request: InferenceRequest,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The dispatching app's compact-floats opt-in travels with the raw
+    request (method_kwargs) and scopes the WORKER-side render: the
+    same worker renders compact text for one app and the widened form
+    for another. The worker's process default is restored afterwards."""
+    import mlserver.codecs.json as _jsoncodec
+    import numpy as np
+    from mlserver.types import InferenceResponse, ResponseOutput, TensorData
+
+    worker = cast(
+        Worker, SimpleNamespace(_settings=settings, _model_registry=model_registry)
+    )
+
+    async def echo_fp32(payload: InferenceRequest) -> InferenceResponse:
+        return InferenceResponse(
+            model_name=sum_model.name,
+            outputs=[
+                ResponseOutput(
+                    name="out",
+                    datatype="FP32",
+                    shape=[1],
+                    data=TensorData(root=np.array([1.1], dtype=np.float32)),
+                )
+            ],
+        )
+
+    mocker.patch.object(sum_model, "predict", side_effect=echo_fp32)
+    body = inference_request.model_dump_json().encode()
+
+    async def render(compact: bool | None) -> bytes:
+        envelope = ModelRequestMessage(
+            id="dispatch-id",
+            model_name=sum_model.name,
+            model_version=sum_model.version,
+            method_name=raw.RAW_INFER_METHOD,
+            method_args=[body, {"content-type": "application/json"}],
+            method_kwargs={"compact_floats": compact} if compact is not None else {},
+        )
+        response = await raw.process_raw_request(worker, envelope)
+        assert response.exception is None
+        reply = response.return_value
+        assert isinstance(reply, raw.RawReply)
+        return reply.body
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    try:
+        # An explicit True must OVERRIDE the False default (with the
+        # default at True, ignoring the override would render the
+        # same bytes — the case could not distinguish honoring from
+        # ignoring).
+        compact_body = await render(True)
+        assert b'"data":[1.1]' in compact_body, compact_body[-60:]
+    finally:
+        monkeypatch.undo()
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+    try:
+        # An explicit False must OVERRIDE the True default (the
+        # mirrored case: each override tested against the OPPOSITE
+        # process default).
+        widened_body = await render(False)
+        assert b"1.100000023841858" in widened_body, widened_body[-60:]
+
+        # No kwarg: the worker KEEPS its process default (True here —
+        # the same default proves the override did not leak into it)
+        default_body = await render(None)
+        assert b'"data":[1.1]' in default_body, default_body[-60:]
+
+        # The process default is unchanged after a scoped render
+        assert _jsoncodec.json_compact_floats_enabled()
+    finally:
+        monkeypatch.undo()
+
+
+async def test_worker_compact_scope_covers_codec_encode(
+    settings: Settings,
+    model_registry: MultiModelRegistry,
+    sum_model: MLModel,
+    inference_request: InferenceRequest,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The compact-floats override must be active when the codec encodes
+    the model's output (NumpyCodec.encode_output → _encode_data), not just
+    at render time — an FP32 small root that the size gate converts to a list during
+    inference cannot produce the compact short repr even when the flag is
+    set later.  This exercises the full codec path, unlike the preconstructed
+    TensorData in the prior test."""
+    import mlserver.codecs.json as _jsoncodec
+    import numpy as np
+    from mlserver.types import InferenceResponse
+    from mlserver.rest import worker as raw_module
+
+    worker = cast(
+        Worker, SimpleNamespace(_settings=settings, _model_registry=model_registry)
+    )
+
+    # Return a RAW ndarray — the codec's encode_output will call _encode_data,
+    # which is where the compact-mode size gate reads the compact flag.
+    async def raw_fp32(payload: InferenceRequest) -> InferenceResponse:
+        from mlserver.codecs.numpy import NumpyCodec
+
+        return InferenceResponse(
+            model_name=sum_model.name,
+            outputs=[
+                NumpyCodec.encode_output("out", np.array([1.1], dtype=np.float32))
+            ],
+        )
+
+    mocker.patch.object(sum_model, "predict", side_effect=raw_fp32)
+    body = inference_request.model_dump_json().encode()
+
+    async def render_via_codec(compact: bool | None) -> bytes:
+        envelope = ModelRequestMessage(
+            id="codec-scope",
+            model_name=sum_model.name,
+            model_version=sum_model.version,
+            method_name=raw_module.RAW_INFER_METHOD,
+            method_args=[body, {"content-type": "application/json"}],
+            method_kwargs={"compact_floats": compact} if compact is not None else {},
+        )
+        response = await raw_module.process_raw_request(worker, envelope)
+        assert response.exception is None, response.exception
+        reply = response.return_value
+        assert isinstance(reply, raw_module.RawReply)
+        return reply.body
+
+    # Worker default False; override True: the compact-mode size gate must NOT fire
+    # (ndarray stays alive for short repr via OPT_SERIALIZE_NUMPY).
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    try:
+        compact_body = await render_via_codec(True)
+        assert b'"data":[1.1]' in compact_body, (
+            f"compact override did not reach the compact-mode size gate — "
+            f"widened bytes: {compact_body[-60:].decode('utf-8', 'replace')}"
+        )
+    finally:
+        monkeypatch.undo()
+
+    # Worker default False; no override: the compact-mode size gate fires (default mode)
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    try:
+        default_body = await render_via_codec(None)
+        assert (
+            b"1.100000023841858" in default_body
+        ), f"widened expected: {default_body[-60:].decode('utf-8', 'replace')}"
+    finally:
+        monkeypatch.undo()
+
+
+async def test_parallel_frontend_forwards_compact_floats_setting(
+    data_plane: DataPlane,
+    sum_model: MLModel,
+    inference_request: InferenceRequest,
+    mocker: MockerFixture,
+):
+    """RawEndpoints forwards the app's compact-floats setting to the
+    worker message, so the worker-side render honours THIS app's
+    opt-in; an unspecified setting (direct class users) sends no
+    kwarg and the worker keeps its process default."""
+    model = parallel(sum_model)
+    get_model = mocker.patch.object(
+        data_plane._model_registry, "get_model", return_value=model
+    )
+    body = inference_request.model_dump_json().encode()
+
+    for compact_floats, expected_kwargs in (
+        (True, {"compact_floats": True}),
+        (False, {"compact_floats": False}),
+        (None, {}),
+    ):
+        endpoints = raw.RawEndpoints(data_plane, compact_floats=compact_floats)
+        await endpoints.infer(
+            request(body, {"content-type": "application/json"}),
+            model.name,
+        )
+        (envelope,) = dispatch_mock(model).call_args.args
+        assert envelope.method_kwargs == expected_kwargs
+        get_model.assert_awaited()

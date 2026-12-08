@@ -5,6 +5,17 @@ We override it to inject `__iter__` and `__getitem__`, as per
 https://pydantic-docs.helpmanual.io/usage/models/#custom-root-types
 
 **NOTE: We also disable validation**
+
+For RootModels whose type hint contains "Any" (TensorData — the compact
+tensor representation kept by NumpyCodec for non-BYTES data), the
+numpy-dependent implementation lives in the hand-written companion
+module `tensordata.py`: every method here delegates to it. The
+generator owns this file's module-level imports (it does not import
+numpy) — the companion module's imports live at its own module level
+(hand-written file), so `from .tensordata import name` inside a method
+body is a single getattr on an already-loaded module, not the numpy
+__all__-walking import machinery. This is the same dependency pattern
+as `base.py` (`from .base import BaseModel`).
 #}
 
 
@@ -53,8 +64,35 @@ class {{ class_name }}({{ base_class }}{%- if fields -%}[{{get_type_hint(fields)
     """
     {%- endif %}
 
+{%- if "Any" in get_type_hint(fields) %}
+    # ---- TensorData: delegate to the hand-written companion module ----
+    # All numpy-dependent logic lives in tensordata.py (a real .py file
+    # where mypy, black, and tests apply). The generated methods below
+    # import from it — each import is a getattr on an already-loaded
+    # module (no __all__, no import machinery).
+
+    def __iter__(self):
+        from .tensordata import tensordata_iter
+        return tensordata_iter(self.root)
+
+    def __eq__(self, other: object) -> bool:
+        from .tensordata import tensordata_eq
+        return tensordata_eq(self.root, other)
+
+    @field_validator("root", mode="wrap")
+    @classmethod
+    def _keep_ndarray_root(cls, value, handler):
+        from .tensordata import keep_ndarray_root
+        return keep_ndarray_root(value, handler)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler, info):
+        from .tensordata import serialize_root
+        return serialize_root(self, handler, info)
+{%- else %}
     def __iter__(self):
         return iter(self.root)
+{%- endif %}
 
     def __getitem__(self, idx):
         return self.root[idx]

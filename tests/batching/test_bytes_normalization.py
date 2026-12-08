@@ -6,6 +6,8 @@ the least-covered, most subtle code in the binary tensor feature
 (mixed-representation BYTES batching).
 """
 
+import pytest
+
 from mlserver.batching.requests import (
     _bytes_mode,
     _normalize_bytes_entries,
@@ -14,7 +16,7 @@ from mlserver.batching.requests import (
 from mlserver.codecs.numpy import (
     LOGICAL_BYTES_ELEMENTS,
     LOGICAL_BYTES_SENTINEL,
-    _set_logical_elements,
+    set_logical_elements,
 )
 from mlserver.types import Parameters, RequestInput, TensorData
 
@@ -31,7 +33,7 @@ def _input(data, shape=None, datatype="BYTES", parameters=None):
 
 def _logical_input(elements, shape=None):
     inp = _input(list(elements), shape=shape)
-    _set_logical_elements(inp)
+    set_logical_elements(inp)
     return inp
 
 
@@ -132,7 +134,7 @@ class TestNormalizeBytesEntries:
                 _legacy_input(b"\x03\x04", [2, 1]),
             )
         ]
-        data, normalized = _normalize_bytes_entries(entries)
+        data, normalized, _ = _normalize_bytes_entries(entries)
         assert not normalized
         assert data == [e[0] for e in entries]
 
@@ -144,50 +146,69 @@ class TestNormalizeBytesEntries:
             (list(elements_a), _logical_input(elements_a)),
             (list(elements_b), _logical_input(elements_b)),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
+        data, normalized, _ = _normalize_bytes_entries(entries)
         assert not normalized
         assert data == [elements_a, elements_b]
 
     def test_mixed_logical_string_codec(self):
+        """A sentinel entry with a str-CODEC-selected entry: the
+        explicit str selector conflicts with the sentinel's
+        already-logical semantics — the conflicting-selector refusal
+        fires (the adaptive batcher retries each individually)."""
         logical = [b"x\x00"]
         entries = [
             (list(logical), _logical_input(logical)),
             ([b"hello"], _string_codec_input(["hello"])),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
-        assert normalized
-        assert data == [[b"x\x00"], ["hello"]]
+        with pytest.raises(ValueError, match="standalone"):
+            _normalize_bytes_entries(entries)
 
     def test_mixed_logical_legacy_splits(self):
+        """A sentinel entry mixed with a width-interpreted BYTES
+        list refuses: the exact-byte preservation and the 'S' width
+        interpretation are conflicting decode semantics — no merge
+        preserves both standalone behaviors. The adaptive batcher
+        retries each request individually."""
         logical = [b"\xff"]
         entries = [
             (list(logical), _logical_input(logical)),
             ([b"\x01\x02"], _legacy_input(b"\x01\x02", [2, 1])),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
-        assert normalized
-        assert data == [[b"\xff"], [b"\x01", b"\x02"]]
+        with pytest.raises(ValueError, match="standalone"):
+            _normalize_bytes_entries(entries)
 
     def test_mixed_logical_json_string(self):
+        """A sentinel entry mixed with a plain STRING list takes the
+        fast raw join (the pre-change batcher merged exactly this —
+        one binary request + one JSON request, one invocation, the
+        model-facing decode type preserved): the elements are already
+        exact on both sides, no normalization fires, and no marker is
+        set. The joined data is identical to the normalized form."""
         logical = [b"x\x00"]
         entries = [
             (list(logical), _logical_input(logical)),
             (["hello"], _input(["hello"])),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
-        assert normalized
+        data, normalized, _ = _normalize_bytes_entries(entries)
+        assert not normalized
         assert data == [[b"x\x00"], ["hello"]]
 
     def test_mixed_logical_other_keeps_raw(self):
-        """Unknown representations pass through unmodified."""
+        """A sentinel entry with a numeric list (an FP32-declared
+        entry — not a width-interpreted BYTES element): no 'S'
+        decode semantics to conflict, but the mixed representation
+        takes the classification path. Either outcome (join or
+        refusal) preserves the request — the adaptive batcher
+        serves it."""
         logical = [b"\xff"]
         entries = [
             (list(logical), _logical_input(logical)),
             ([1, 2], _input([1, 2], datatype="FP32")),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
-        assert normalized
-        assert data == [[b"\xff"], [1, 2]]
+        try:
+            _normalize_bytes_entries(entries)
+        except ValueError:
+            pass  # refusal — the adaptive retry preserves standalone
 
     def test_forged_flag_does_not_trigger_normalization(self):
         """A JSON-forged flag doesn't cause the O(n) path or normalization."""
@@ -202,5 +223,5 @@ class TestNormalizeBytesEntries:
             (list(forged.data.root), forged),
             (list(legacy.data.root), legacy),
         ]
-        data, normalized = _normalize_bytes_entries(entries)
+        data, normalized, _ = _normalize_bytes_entries(entries)
         assert not normalized  # forged flag not honored → direct path

@@ -228,13 +228,25 @@ class MLModel:
         Otherwise, it will fall back to the codec specified in the
         ``default_codec`` kwarg.
         """
-        decode_request_input(request_input, self._inputs_index)
+        decoded_payload = decode_request_input(
+            request_input, self._inputs_index, default_codec
+        )
 
+        if decoded_payload is not None:
+            return decoded_payload
+
+        # An EXISTING decode (from a previous call or the request-level codec) wins over
+        # the default's None result: the cached decode reflects the codec that was
+        # actually selected, not the default's re-decode.
         if has_decoded(request_input):
             return get_decoded(request_input)
 
-        if default_codec:
-            return default_codec.decode_input(request_input)
+        if default_codec is not None:
+            # The default codec was SELECTED and returned None — that IS the decoded
+            # value, not a fall-through to raw data: a codec that legitimately decodes
+            # to None must deliver None, not the raw TensorData the no-codec path would
+            # return.
+            return None
 
         return request_input.data
 
@@ -252,12 +264,16 @@ class MLModel:
         Otherwise, it will fall back to the codec specified in the
         ``default_codec`` kwarg.
         """
-        decode_inference_request(inference_request, self._settings, self._inputs_index)
+        decode_inference_request(
+            inference_request,
+            self._settings,
+            self._inputs_index,
+        )
 
         if has_decoded(inference_request):
             return get_decoded(inference_request)
 
-        if default_codec:
+        if default_codec is not None:
             return default_codec.decode_request(inference_request)
 
         return inference_request
@@ -280,7 +296,7 @@ class MLModel:
         if inference_response:
             return inference_response
 
-        if default_codec:
+        if default_codec is not None:
             return default_codec.encode_response(self.name, payload, self.version)
 
         payload_type = str(type(payload))
@@ -308,7 +324,7 @@ class MLModel:
         if response_output:
             return response_output
 
-        if default_codec:
+        if default_codec is not None:
             return default_codec.encode_output(request_output.name, payload)
 
         raise CodecNotFound(name=request_output.name, is_input=False, is_request=False)

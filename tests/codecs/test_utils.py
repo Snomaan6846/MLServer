@@ -78,7 +78,40 @@ def test_encode_response_output(
         )
     }
     response_output = encode_response_output(payload, request_output, metadata_outputs)
-    assert response_output == expected
+    if expected is None:
+        assert response_output is None
+    else:
+        # Wire-level comparison: NumpyCodec outputs keep their ndarray
+        # root, which serialises to the same JSON as the expected list.
+        assert response_output is not None
+        # Python-level comparison FIRST: a BYTES regression from
+        # [b"asd"] to ["asd"] serialises to the same JSON text —
+        # only the root type comparison catches it
+        actual_root = response_output.data.root
+        expected_root = expected.data.root
+        expected_values = (
+            expected_root.tolist()
+            if isinstance(expected_root, np.ndarray)
+            else expected_root
+        )
+        if isinstance(expected_values, list) and any(
+            isinstance(v, bytes) for v in expected_values
+        ):
+            actual_values = (
+                actual_root.tolist()
+                if isinstance(actual_root, np.ndarray)
+                else actual_root
+            )
+            assert isinstance(
+                actual_root, (list, np.ndarray)
+            ), f"BYTES root type regression: {type(actual_root).__name__}"
+            assert all(
+                isinstance(v, bytes) for v in actual_values
+            ), f"BYTES values regressed to strings: {actual_values}"
+        # Direct model equality (the pre-change assertion): stronger
+        # than a model_dump_json comparison — it exercises __eq__ on
+        # the actual root types (ndarray vs list included).
+        assert response_output == expected
 
 
 @pytest.mark.parametrize(
@@ -149,6 +182,30 @@ def test_encode_inference_response(
     sum_model_settings: ModelSettings,
 ):
     inference_response = encode_inference_response(payload, sum_model_settings)
+    # Wire-level comparison: NumpyCodec outputs keep their ndarray root,
+    # which serialises to the same JSON as the expected list.
+    assert inference_response is not None
+    # Python-level BYTES check on each output (same as the output-level
+    # test above — JSON serialisation normalises bytes to strings)
+    for actual_out, expected_out in zip(inference_response.outputs, expected.outputs):
+        expected_vals = (
+            expected_out.data.root.tolist()
+            if isinstance(expected_out.data.root, np.ndarray)
+            else expected_out.data.root
+        )
+        if isinstance(expected_vals, list) and any(
+            isinstance(v, bytes) for v in expected_vals
+        ):
+            actual_vals = (
+                actual_out.data.root.tolist()
+                if isinstance(actual_out.data.root, np.ndarray)
+                else actual_out.data.root
+            )
+            assert all(
+                isinstance(v, bytes) for v in actual_vals
+            ), f"BYTES values regressed to strings: {actual_vals}"
+    # Direct model equality (the pre-change assertion) — see the
+    # output-level test above.
     assert inference_response == expected
 
 

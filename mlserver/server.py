@@ -66,6 +66,12 @@ class MLServer:
         self._model_repository = ModelRepositoryFactory.resolve_model_repository(
             self._settings
         )
+        # The opt-in compact FP32 JSON rendering: set wherever
+        # serialization can run (this process and the inference
+        # workers, whose bootstrap sets it in their own entry).
+        from .codecs.json import set_json_compact_floats
+
+        set_json_compact_floats(settings.rest_json_compact_floats)
         self._data_plane = DataPlane(
             settings=self._settings, model_registry=self._model_registry
         )

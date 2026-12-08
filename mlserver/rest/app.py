@@ -58,6 +58,15 @@ def create_app(
     *,
     track_inference_response: Callable[[ASGIApp], ASGIApp] | None = None,
 ) -> FastAPI:
+    # The compact-floats opt-in is per-request scoped: an ASGI middleware sets the
+    # ContextVar for the duration of every request, so multiple apps in one process each
+    # see their own setting. MLServer.__init__ also sets the process-level default
+    # (idempotently) for workers and direct serializer calls outside a request context —
+    # embedders bypassing MLServer get their default set here.
+    from ..codecs.json import set_json_compact_floats
+
+    set_json_compact_floats(settings.rest_json_compact_floats)
+
     endpoints = Endpoints(data_plane)
     model_repository_endpoints = ModelRepositoryEndpoints(model_repository_handlers)
 
@@ -73,10 +82,15 @@ def create_app(
         if settings.rest_worker_json:
             from .worker import RawEndpoints
 
-            json_infer = RawEndpoints(data_plane).infer
+            json_infer = RawEndpoints(
+                data_plane, compact_floats=settings.rest_json_compact_floats
+            ).infer
 
         binary_infer = BinaryTensorEndpoints(
-            data_plane, json_infer=json_infer, worker_binary=settings.rest_worker_binary
+            data_plane,
+            json_infer=json_infer,
+            worker_binary=settings.rest_worker_binary,
+            compact_floats=settings.rest_json_compact_floats,
         ).infer
 
         async def infer_with_binary(
@@ -107,7 +121,9 @@ def create_app(
     elif settings.rest_worker_json:
         from .worker import RawEndpoints
 
-        infer_endpoint = RawEndpoints(data_plane).infer
+        infer_endpoint = RawEndpoints(
+            data_plane, compact_floats=settings.rest_json_compact_floats
+        ).infer
         # A Request argument avoids frontend JSON conversion. Preserve the
         # public body schema even though FastAPI no longer parses it here.
         inference_openapi = {
@@ -153,15 +169,20 @@ def create_app(
             openapi_extra=inference_openapi,
         ),
         # Model generate
+        # response_model keeps the declared response schema in
+        # OpenAPI (the handler returns a pre-encoded Response, which
+        # FastAPI serves as-is — the model only documents the route).
         inference_route(
             "/v2/models/{model_name}/generate",
             endpoints.infer,
             methods=["POST"],
+            response_model=InferenceResponse,
         ),
         inference_route(
             "/v2/models/{model_name}/versions/{model_version}/generate",
             endpoints.infer,
             methods=["POST"],
+            response_model=InferenceResponse,
         ),
         # Model infer_stream
         inference_route(
@@ -262,6 +283,30 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
+
+    # Per-request compact-floats scoping: a pure ASGI middleware sets the ContextVar for
+    # the duration of every request (multiple apps in one process each see their own
+    # rest_json_compact_floats setting). Zero per-request overhead (no task creation,
+    # unlike BaseHTTPMiddleware). Registered outermost so the ContextVar is set before
+    # any handler or downstream middleware serializes a response.
+    from ..codecs.json import _CompactFloatsFlag
+
+    _compact_flag = settings.rest_json_compact_floats
+
+    class _CompactFloatsASGIMiddleware:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            # Set the per-request override; the middleware's token
+            # reset restores the process default on exit.
+            token = _CompactFloatsFlag._override.set(_compact_flag)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                _CompactFloatsFlag._override.reset(token)
+
+    app.add_middleware(_CompactFloatsASGIMiddleware)
 
     if settings.tracing_server:
         tracer_provider = get_tracer_provider(settings)

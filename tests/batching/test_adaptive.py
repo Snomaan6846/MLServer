@@ -68,6 +68,9 @@ async def test_batcher(
         assert sent_request.id == response.id
 
         expected = await sum_model.predict(sent_request)
+        # Direct model equality: the split output's ndarray root
+        # compares exactly against the direct prediction's root
+        # (TensorData.__eq__ handles ndarray operands).
         assert expected == response
 
 
@@ -360,4 +363,235 @@ async def test_predict(
         assert req_shape.batch_size == res_shape.batch_size
 
         expected = await sum_model.predict(req)
+        # Direct model equality (the pre-change assertion): the
+        # split output's ndarray root compares exactly against the
+        # direct prediction's root.
         assert res == expected
+
+
+async def test_merge_error_fails_only_its_own_batch(caplog, monkeypatch):
+    """A merge failure must fail only the malformed request itself. A
+    malformed list entry batched with an ndarray-backed one raises in
+    the merge's declared-dtype conversion; letting that propagate
+    kills the batching task and _clear_queue fails EVERY pending
+    future — including requests queued after, from other clients.
+    The batcher retries each request of a failed merge individually,
+    so a VALID request co-batched with a malformed one serves
+    normally (a client must not fail another client's requests),
+    requests in later batches serve normally with valid shape and
+    values, and only the malformed request fails. The failing
+    payload's value must not reach the logs.
+
+    Batch membership is deterministic by construction, not by timing:
+    the request queue is BOUNDED at max_batch_size, so only the first
+    pair enters before the batcher consumes; the remaining puts block
+    until the first batch's dequeues free space — the batcher fills
+    every batch by size. The wall-clock deadline is pinned (a stalled
+    event loop past the deadline could otherwise emit a partial batch
+    between dequeues); the real deadline stays in place for
+    production, and max_batch_time remains as a safety net."""
+    import logging
+
+    import numpy as np
+
+    import mlserver.batching.adaptive as adaptive_module
+    from mlserver.context import model_name_var, model_version_var
+    from mlserver.settings import ModelSettings
+    from mlserver.types import InferenceRequest, RequestInput, TensorData
+    from tests.fixtures import BatchAwareModel
+
+    settings = ModelSettings(
+        name="merge-model",
+        implementation=BatchAwareModel,
+        max_batch_size=2,
+        max_batch_time=30,
+    )
+    model = BatchAwareModel(settings)
+    await model.load()
+    # The queue monitor logs metrics, which needs the model context
+    # (normally set by the inference middleware).
+    model_name_var.set("merge-model")
+    model_version_var.set("v1")
+    batcher = AdaptiveBatcher(model)
+    batcher.setup()
+
+    # Pin the batch deadline: membership must never depend on
+    # wall-clock scheduling (a >max_batch_time loop stall between
+    # dequeues would break a partial batch out of the size loop).
+    monkeypatch.setattr(adaptive_module, "monotonic", lambda: 1000.0)
+
+    def _request(data) -> InferenceRequest:
+        return InferenceRequest(
+            inputs=[
+                RequestInput(name="input-0", shape=[1, 1], datatype="FP32", data=data)
+            ]
+        )
+
+    # Batch 1: a good ndarray-backed request + a malformed list entry
+    # (the marker string cannot convert to the declared FP32 when any
+    # entry is an ndarray). Batch 2: two good requests that must serve
+    # normally. All four are queued before the batcher processes
+    # them, so the two batches fill by size.
+    payloads = (
+        _request(TensorData(root=np.array([1.5], dtype=np.float32))),
+        _request(TensorData(root=["s3cret-merge-token"])),
+        _request(TensorData(root=[2.5])),
+        _request(TensorData(root=[3.5])),
+    )
+    # Reset the warning limiter's window BEFORE dispatch: the
+    # warning fires during the awaits below, and resetting after
+    # cannot bring a suppressed record back
+    monkeypatch.setattr(adaptive_module._merge_warn_throttle, "_last_emitted", None)
+
+    tasks = [asyncio.create_task(batcher.predict(p)) for p in payloads]
+
+    results = {}
+    with caplog.at_level(logging.WARNING):
+        for i, task in enumerate(tasks):
+            try:
+                results[i] = await asyncio.wait_for(task, timeout=10)
+            except Exception as err:
+                results[i] = err
+
+    # The merge warning FIRED (the limiter can suppress the record
+    # when another merge failure already logged in this process —
+    # reset it so this test observes its own warning). Without the
+    # warning, the payload-omission check below is vacuous: silence
+    # also omits the payload.
+    # The warning is asserted on the ACTUAL message ("Batch merge
+    # failed"), not any record containing "merge": the setup's own
+    # "Adaptive Batching is enabled for model 'merge-model'" record
+    # satisfies a substring search without the merge failure ever
+    # logging.
+    merge_warnings = [
+        r for r in caplog.records if "Batch merge failed" in r.getMessage()
+    ]
+    assert merge_warnings, (
+        "no merge warning was logged — the omission check below "
+        "cannot distinguish suppression from silence"
+    )
+
+    # The merge error's message quotes the offending payload — only
+    # the exception type and the affected request IDs may reach the
+    # logs, never the payload's value.
+    assert (
+        "s3cret-merge-token" not in caplog.text
+    ), "the merge failure logged the payload's value"
+
+    # The MALFORMED request (1) fails — its own input cannot be
+    # served. The VALID request co-batched with it (0) must NOT fail
+    # for another client's input: the merge failure retries each
+    # request individually, so request 0 serves its own row with
+    # shape and values.
+    assert isinstance(results[1], ValueError), (
+        f"the malformed request unexpectedly {results[1]!r} — "
+        "expected the conversion error"
+    )
+    expected = {0: 1.5, 2: 2.5, 3: 3.5}
+    for i, value in expected.items():
+        assert not isinstance(results[i], BaseException), (
+            f"valid request {i} failed with {results[i]!r} — a "
+            "malformed co-batched request must not fail another "
+            "client's request"
+        )
+        output = results[i].outputs[0]
+        assert list(output.shape) == [1, 1], (
+            f"recovered response {i} has shape {output.shape} — "
+            "expected the request's own row"
+        )
+        assert list(output.data.root) == [value], (
+            f"recovered response {i} has data {output.data.root!r} — "
+            f"expected [{value}]"
+        )
+
+
+async def test_adaptive_retry_preserves_values_on_datatype_mismatch(
+    adaptive_batcher: AdaptiveBatcher,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A batch mixing declared datatypes (INT64 and UINT64) fails the
+    merge — the adaptive batcher's RETRY path (not a hand-built
+    singleton) re-batches each request individually, and each retry
+    decodes to its ORIGINAL request's exact values and dtype, in both
+    arrival orders."""
+    import numpy as np
+
+    from mlserver.codecs.numpy import NumpyCodec
+
+    def int64_req():
+        return InferenceRequest(
+            inputs=[
+                # >256B: the ndarray-rooted entry exercises the merge's
+                # dtype-conversion conflict that triggers the retry path
+                NumpyCodec.encode_input(
+                    "input-0",
+                    np.concatenate(
+                        [np.array([[-1]]), np.zeros((69, 1), dtype=np.int64)]
+                    ).astype(np.int64),
+                )
+            ]
+        )
+
+    def uint64_req():
+        return InferenceRequest(
+            inputs=[
+                NumpyCodec.encode_input(
+                    "input-0",
+                    np.concatenate(
+                        [np.array([[2**63 + 1]]), np.zeros((69, 1), dtype=np.uint64)]
+                    ).astype(np.uint64),
+                )
+            ]
+        )
+
+    for first_req, second_req in (
+        (int64_req(), uint64_req()),
+        (uint64_req(), int64_req()),
+    ):
+        internal_ids = []
+        originals = {}
+        for req in (first_req, second_req):
+            internal_id, _ = await adaptive_batcher._queue_request(req)
+            internal_ids.append(internal_id)
+            originals[internal_id] = req
+
+        # Pin the clock (as the adjacent deadline test does): if the
+        # batch deadline expired between dequeues, _batch_requests()
+        # could emit two ORDINARY singleton batches and the assertion
+        # below would pass without exercising the MERGE-RECOVERY path
+        # at all.
+        monotonic_pin = [1000.0]
+
+        def fake_monotonic():
+            monotonic_pin[0] += 0.001
+            return monotonic_pin[0]
+
+        monkeypatch.setattr(adaptive_module, "monotonic", fake_monotonic)
+        batches = [b async for b in adaptive_batcher._batch_requests()]
+        monkeypatch.undo()
+
+        # Every queued ID appears EXACTLY once across the emitted
+        # batches (the recovery served both, neither twice)
+        emitted_ids = [iid for b in batches for iid in b.inference_requests.keys()]
+        assert sorted(emitted_ids) == sorted(internal_ids), emitted_ids
+
+        # The merge refused the mixed datatypes: the retry path yields
+        # one SINGLETON batch per request, never a merged batch.
+        assert len(batches) == 2, [len(b.inference_requests) for b in batches]
+        for batch in batches:
+            assert len(batch.inference_requests) == 1
+
+        # Each retry decodes to its ORIGINAL request's values: compare
+        # the decoded tensor against the request that was queued, not
+        # against a value-selected expectation.
+        for batch in batches:
+            ((internal_id, _),) = batch.inference_requests.items()
+            original = originals[internal_id]
+            decoded = NumpyCodec.decode_input(batch.merged_request.inputs[0])
+            original_root = original.inputs[0].data.root
+            assert (
+                decoded.dtype == original_root.dtype
+            ), f"retry changed the dtype: {decoded.dtype} != {original_root.dtype}"
+            assert int(decoded.reshape(-1)[0]) == int(
+                original_root.reshape(-1)[0]
+            ), "retry changed the value"

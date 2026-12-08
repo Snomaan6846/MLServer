@@ -567,7 +567,7 @@ class TestBytesFraming:
         assert restored == elements
 
     def test_non_utf8_codec_roundtrip_preserves_bytes(self):
-        # The reviewer-prescribed regression: wire -> parse -> NumPy
+        # The full-chain regression: wire -> parse -> NumPy
         # decode -> NumPy encode_output -> binary response must equal
         # the original bytes, including trailing NULs and non-UTF-8
         # values.  Opaque elements take the object-dtype path: exact
@@ -685,10 +685,11 @@ class TestBytesFraming:
         ]
 
     def test_mixed_logical_legacy_batch_normalizes(self):
-        # Mixed representations share one codec mode after merge:
-        # legacy packed buffers split into elements by the codec's
-        # itemsize, so the merged batch decodes coherently.
-        from mlserver.codecs.numpy import NumpyCodec
+        # Mixed sentinel+legacy representations REFUSE: the sentinel's
+        # exact-byte preservation and the 'S' width interpretation
+        # are conflicting decode semantics — no merge preserves both
+        # standalone behaviors. The adaptive batcher retries each
+        # request individually.
         from mlserver.batching.requests import BatchedRequests
         from mlserver.grpc.buffers import restore_list_inputs
         from mlserver.types import RequestInput
@@ -707,11 +708,8 @@ class TestBytesFraming:
                 )
             ]
         )
-        merged = BatchedRequests({"a": logical, "b": legacy}).merged_request
-
-        decoded = NumpyCodec.decode_input(merged.inputs[0])
-        assert decoded.size == 4
-        assert decoded.reshape(-1).tolist() == [b"\xff", b"abc", b"\x01", b"\x02"]
+        with pytest.raises(ValueError, match="standalone"):
+            BatchedRequests({"a": logical, "b": legacy})
 
     def test_legacy_only_batch_keeps_packed_interpretation(self):
         from mlserver.codecs.numpy import NumpyCodec
@@ -826,39 +824,25 @@ class TestBytesFraming:
         expected_a = self._standalone_decoded(requests["a"])
         expected_b = self._standalone_decoded(requests["b"])
 
-        merged = BatchedRequests(requests).merged_request
-        # The merged input must not carry a per-request content_type: a
-        # "str" selector would route the whole merged batch through the
-        # string codec and mis-decode the other requests' normalized
-        # bytes elements (a cross-request, order-dependent failure).
-        merged_params = merged.inputs[0].parameters
-        assert merged_params is None or merged_params.content_type is None
-        decoded = NumpyCodec.decode_input(merged.inputs[0]).reshape(-1).tolist()
-
-        assert decoded == expected_a + expected_b
-        # the merged shape's element count matches the merged data
-        merged_shape = merged.inputs[0].shape
-        assert len(decoded) == np.prod(merged_shape)
-
-        # Prediction parity: an echo model's split response returns
-        # each request its standalone values.
-        from mlserver.types import InferenceResponse, ResponseOutput
-
-        batcher = BatchedRequests(requests)
-        echo = InferenceResponse(
-            model_name="m",
-            outputs=[
-                ResponseOutput(
-                    name="s",
-                    datatype="BYTES",
-                    shape=merged_shape,
-                    data=TensorData(decoded),
-                )
-            ],
+        # The outcome depends on the other entry's representation:
+        # a JSON STRING list merges (the fast join — string elements
+        # are unaffected by the sentinel parameter the joined
+        # parameters carry); a BYTES list (width-interpreted or
+        # codec-selected) REFUSES (the sentinel's exact-byte
+        # preservation and the 'S' width interpretation are
+        # conflicting decode semantics — no merge preserves both;
+        # the adaptive batcher retries each individually).
+        other_data = other.inputs[0].data.root
+        is_string_list = isinstance(other_data, list) and all(
+            isinstance(v, str) for v in other_data
         )
-        split = batcher.split_response(echo)
-        assert split["a"].outputs[0].data.root == expected_a
-        assert split["b"].outputs[0].data.root == expected_b
+        if is_string_list:
+            merged = BatchedRequests(requests).merged_request
+            decoded = NumpyCodec.decode_input(merged.inputs[0]).reshape(-1).tolist()
+            assert decoded == expected_a + expected_b
+        else:
+            with pytest.raises(ValueError, match="standalone"):
+                BatchedRequests(requests)
 
     def test_shape_data_mismatch_passes_through(self):
         """A declared-shape/data mismatch passes through as flat bytes
@@ -972,7 +956,7 @@ class TestBytesFraming:
             data=TensorData([b"\x01"] * 1000),
         )
         entries = [(list(large_legacy.data.root), large_legacy)] * 10
-        data, normalized = _normalize_bytes_entries(entries)
+        data, normalized, _ = _normalize_bytes_entries(entries)
         assert not normalized
         assert len(data) == 10
 
@@ -1311,3 +1295,86 @@ class TestNestedBytesOutputs:
         body, header_length = encode_binary_response(response, default_binary=False)
         header = orjson.loads(body[:header_length])
         assert header["outputs"][0]["data"] == [["a", "b"]]
+
+
+class TestParseBinaryRequestBytesDecode:
+    def test_trailing_nul_bytes_decode_through_string_codec(self):
+        """The production chain for a binary BYTES input with a
+        trailing NUL: the parser stores the elements as a
+        sentinel-flagged object array (the Unicode path would damage
+        them); the caller's default StringCodec must decode the
+        ELEMENTS — ['ab', 'cd\\x00'] — not the silent '' the unscoped
+        as_list path produced before the fix (data loss)."""
+        import json as _json
+        import struct as _struct
+
+        from mlserver.codecs.string import StringCodec
+        from mlserver.codecs.utils import decode_request_input
+
+        elem0, elem1 = b"ab", b"cd\x00"
+        framed = (
+            _struct.pack("<I", len(elem0))
+            + elem0
+            + _struct.pack("<I", len(elem1))
+            + elem1
+        )
+        header = {
+            "inputs": [
+                {
+                    "name": "input-0",
+                    "datatype": "BYTES",
+                    "shape": [1, 2],
+                    "parameters": {"binary_data_size": len(framed)},
+                }
+            ]
+        }
+        header_bytes = _json.dumps(header).encode()
+        body = header_bytes + framed
+
+        request, _ = parse_binary_request(body, len(header_bytes))
+        inp = request.inputs[0]
+
+        # the codec itself
+        assert StringCodec.decode_input(inp) == ["ab", "cd\x00"]
+        # the caller's-default order (the reported path)
+        assert decode_request_input(inp, {}, default_codec=StringCodec) == [
+            "ab",
+            "cd\x00",
+        ]
+
+
+def test_binary_encoding_parity_ndarray_vs_list_root():
+    """The binary chunk for an FP32 tensor must be byte-identical whether
+    the root is an ndarray (the size gate preserved it under compact mode) or a list
+    (the size gate converted it in default mode) — the binary wire format is the
+    deployed contract, not the IPC representation."""
+    from mlserver.types import ResponseOutput, TensorData
+
+    values = np.array(
+        [1.1, -2.2, 0.0, 3.3e10, -4.4e-10, np.inf, -0.0, np.nan],
+        dtype=np.float32,
+    )
+
+    nd_output = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1, 8],
+        data=TensorData(root=values.copy()),
+    )
+    nd_bytes = _encode_output_bytes(nd_output)
+
+    list_output = ResponseOutput(
+        name="o",
+        datatype="FP32",
+        shape=[1, 8],
+        data=TensorData(root=values.tolist()),
+    )
+    list_bytes = _encode_output_bytes(list_output)
+
+    assert nd_bytes is not None, "ndarray encoding returned None"
+    assert list_bytes is not None, "list encoding returned None"
+    assert nd_bytes == list_bytes, (
+        f"binary encoding differs between root types:\n"
+        f"  ndarray: {nd_bytes.hex()}\n"
+        f"  list:    {list_bytes.hex()}"
+    )

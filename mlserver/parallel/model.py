@@ -76,12 +76,21 @@ class ParallelModel(MLModel):
         return inference_response
 
     async def _send(self, method_name: str, *args, **kwargs) -> Any | None:
+        # Forward the frontend's compact_floats state through the
+        # prediction envelope — the ContextVar doesn't survive the
+        # IPC boundary. A dedicated field on the message, not a
+        # method_kwargs key: kwargs flow verbatim to the model's
+        # method and a custom parameter of the same name would be
+        # stripped if piggy-backed through the kwargs dict.
+        from ..codecs.json import json_compact_floats_enabled
+
         req_message = ModelRequestMessage(
             model_name=self.name,
             model_version=self.version,
             method_name=method_name,
             method_args=args,
             method_kwargs=kwargs,
+            compact_floats=(True if json_compact_floats_enabled() else None),
         )
 
         response_message = await self._dispatcher.dispatch_request(req_message)

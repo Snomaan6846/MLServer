@@ -23,6 +23,7 @@ from ..inference_lifetime import (
     inference_cleanup,
     own_inference_task,
 )
+from ..codecs.utils import strip_wire_batch_markers
 from ..context import model_context
 from ..settings import Settings
 from ..registry import MultiModelRegistry
@@ -316,8 +317,23 @@ class DataPlane:
     def _prepare_payload(
         self, payload: InferenceRequest, model: MLModel
     ) -> InferenceRequest:
-        if (model.settings.max_batch_size or model.settings.max_batch_time) and (
-            self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+        # Client-supplied parameters cannot populate the batcher's internal
+        # normalization marker (state provenance): strip it here, at the seam every
+        # inference path crosses (REST JSON, REST binary, gRPC). The batcher sets the
+        # marker only on the MERGED request it constructs below this point, so the
+        # internal flow is unaffected.
+        strip_wire_batch_markers(payload)
+        # Match load_batching's install condition exactly (max_batch_size > 1 AND
+        # max_batch_time > 0): without a batcher there is nothing to restore FOR —
+        # restoring anyway would pay a full tolist() per request on the measured
+        # unbatched path (e.g. max_batch_size=8 with max_batch_time=0, which loads no
+        # batcher and only warns).
+        if (
+            model.settings.max_batch_size > 1
+            and model.settings.max_batch_time > 0
+            and (
+                self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+            )
         ):
             from ..grpc.buffers import restore_list_inputs
 
