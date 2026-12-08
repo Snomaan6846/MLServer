@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
+import zmq
 
-zmq = pytest.importorskip("zmq")
 from mlserver.parallel import zmq as transport  # noqa: E402
 from mlserver.parallel.errors import WorkerError  # noqa: E402
 from mlserver.parallel.messages import (  # noqa: E402

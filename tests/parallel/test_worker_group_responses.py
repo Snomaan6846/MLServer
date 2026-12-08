@@ -158,8 +158,6 @@ async def test_fatal_group_propagates_when_load_and_cleanup_fail(
 async def test_frontend_acknowledges_worker_group_reply(
     settings, sum_model_settings, transport, outcome
 ):
-    if transport == "zmq":
-        pytest.importorskip("zmq")
     settings.parallel_workers = 1
     settings.parallel_inference_transport = transport
     settings.model_operation_timeout = 10

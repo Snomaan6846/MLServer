@@ -49,6 +49,7 @@
 "python-dotenv","1.0.1","BSD License"
 "python-multipart","0.0.32","Apache-2.0"
 "pytz","2024.2","MIT License"
+"pyzmq","27.3.0","BSD-3-Clause"
 "scikit-learn","1.5.2","BSD License"
 "scipy","1.13.1","BSD License"
 "six","1.16.0","MIT License"

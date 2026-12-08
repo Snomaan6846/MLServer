@@ -228,8 +228,8 @@ ordering. The main starting points are:
 The socket-acquisition tests supervise disposable subprocesses because a native
 `Context.term()` hang prevents an asyncio watchdog on that same loop from running.
 They use real sockets with worker identity doubles; separate integration tests
-establish real model-worker exit and replay behavior. With the optional ZeroMQ
-dependency installed, run that native matrix with either probe-loop policy:
+establish real model-worker exit and replay behavior. Run that native matrix
+with either probe-loop policy:
 
 ```sh
 poetry run pytest tests/parallel/test_zmq_acquisition.py

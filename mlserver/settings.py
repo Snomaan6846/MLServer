@@ -353,7 +353,7 @@ class Settings(BaseSettings):
     across."""
 
     parallel_inference_transport: Literal["queue", "zmq"] = "queue"
-    """Inference IPC transport; ZeroMQ requires the optional ``zmq`` extra.
+    """Inference IPC transport; ZeroMQ is provided by the PyZMQ dependency.
 
     Model-control messages retain multiprocessing queues in either mode.
     """

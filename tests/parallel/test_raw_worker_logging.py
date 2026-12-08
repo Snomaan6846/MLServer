@@ -52,7 +52,6 @@ async def test_raw_model_error_logs_one_worker_traceback(
     if transport == "queue":
         response = await error_worker._process_request(envelope)
     else:
-        pytest.importorskip("zmq")
         from mlserver.parallel.zmq import _reply
 
         socket = SimpleNamespace(send=AsyncMock())

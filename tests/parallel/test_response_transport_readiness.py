@@ -4,13 +4,12 @@ import asyncio
 
 import grpc
 import pytest
+import zmq
 from httpx import AsyncClient
 
 from mlserver.grpc import dataplane_pb2 as pb
 from mlserver.grpc.converters import ModelInferRequestConverter
 from mlserver.grpc.dataplane_pb2_grpc import GRPCInferenceServiceStub
-
-zmq = pytest.importorskip("zmq")
 
 
 @pytest.fixture

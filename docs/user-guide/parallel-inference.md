@@ -43,7 +43,7 @@ This means that we can get full access to the underlying hardware.
 Managing the Inter-Process Communication (IPC) between the main MLServer
 process and the inference pool workers brings in some overhead.
 MLServer manages worker processes through `multiprocessing` and uses
-`multiprocessing.Queue` for inference messages by default. The optional ZeroMQ
+`multiprocessing.Queue` for inference messages by default. The ZeroMQ
 transport changes inference IPC while retaining queues for model control.
 Both transports serialize requests and responses. See
 [Inference Performance Options](./performance.md) for configuration and the

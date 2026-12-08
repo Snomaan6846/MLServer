@@ -23,7 +23,7 @@ health-check responses are always logged.
 
 The [Inference Performance Options guide](../user-guide/performance.md) explains
 how to enable worker REST JSON, compact raw FP32 gRPC inputs, REST binary
-tensor data and the optional ZeroMQ inference transport, including their
+tensor data and the ZeroMQ inference transport, including their
 requirements and defaults.
 
 ## Settings

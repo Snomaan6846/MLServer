@@ -1,4 +1,4 @@
-"""Optional local inference IPC using ZeroMQ and Queue's pickle serializer.
+"""Local inference IPC using ZeroMQ and Queue's pickle serializer.
 
 Only endpoint strings belong on a spawned Worker. Contexts and sockets are
 created in their owning process; model control messages keep their queues.
