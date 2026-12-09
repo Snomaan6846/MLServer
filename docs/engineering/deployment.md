@@ -303,15 +303,19 @@ For CPU-bound models, enable parallel workers to bypass the Python GIL:
 }
 ```
 
-Each worker runs in a separate process with its own copy of the model.
-Communication between the main process and workers uses multiprocessing queues.
+This configures four worker processes per pool. Each worker loads a copy of
+every model assigned to its pool.
 
 ### Resource Considerations
 
-- Each worker loads a full copy of the model into memory
-- Total memory ≈ `parallel_workers × model_size + overhead`
-- Set CPU requests/limits to at least `parallel_workers` cores
+- Measure host and device memory for the loaded model copies in every pool.
+  Include server and idle worker overhead.
+- Size CPU requests and limits for the tested workload, including the total
+  number of workers and the native runtime threads in each worker.
 - The `.metrics` directory must be shared across workers (configured via `metrics_dir`)
+
+See [Parallel Inference](../user-guide/parallel-inference.md#model-groups-and-worker-sizing)
+for examples of how grouping affects the total worker and model replica counts.
 
 ---
 

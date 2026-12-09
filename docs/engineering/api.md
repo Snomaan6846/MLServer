@@ -484,7 +484,7 @@ class MyModel(MLModel):
 | `grpc_port` | int | `8081` | gRPC server port |
 | `metrics_port` | int | `8082` | Metrics server port |
 | `metrics_endpoint` | string | `/metrics` | Prometheus scrape path (null to disable) |
-| `parallel_workers` | int | `1` | Number of parallel inference workers |
+| `parallel_workers` | int | `1` | Worker processes per pool. Zero disables parallel inference. Negative server values are rejected. |
 | `parallel_workers_timeout` | int | `5` | Worker shutdown grace timeout (seconds) |
 | `model_repository_root` | string | `.` | Path to model repository |
 | `load_models_at_startup` | bool | `true` | Auto-load models on start |

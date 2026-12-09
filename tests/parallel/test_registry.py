@@ -1021,7 +1021,7 @@ async def test_same_gid_reuses_pool(
     sum_model_settings: ModelSettings,
     inference_request: InferenceRequest,
 ):
-    """Two models with the same inference_pool_gid must share one pool instance."""
+    """Models in the server environment with the same group ID share a pool."""
     shared_gid = "shared-gid"
 
     settings_a = deepcopy(sum_model_settings)
@@ -1056,7 +1056,7 @@ async def test_same_gid_no_redundant_pool_spawn(
     inference_pool_registry: InferencePoolRegistry,
     simple_model_settings: ModelSettings,
 ):
-    """Second load with same GID must not construct a new InferencePool.
+    """A second load in the same named pool reuses the existing pool.
 
     Regression test for the setdefault() bug where InferencePool() was
     eagerly evaluated (spawning workers) even when the gid was already
@@ -1150,7 +1150,7 @@ async def test_reload_model_same_gid(
     inference_pool_registry: InferencePoolRegistry,
     sum_model_settings: ModelSettings,
 ):
-    """Reloading a model with the same GID reuses the same inference pool."""
+    """Reloading with the same group ID and environment reuses the pool."""
     settings = deepcopy(sum_model_settings)
     assert settings.parameters is not None
     settings.parameters.inference_pool_gid = "reload-gid"

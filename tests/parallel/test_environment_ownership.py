@@ -1,4 +1,4 @@
-"""Extracted directories outlive workers, but never retain stale deletion owners."""
+"""Protect the identity and lifetime of custom worker environments."""
 
 import asyncio
 import gc
@@ -6,12 +6,17 @@ import io
 from pathlib import Path
 import sys
 import tarfile
+import weakref
 
 import pytest
 
+from mlserver.env import _extract_env, compute_hash_of_file, compute_hash_of_string
+from mlserver.errors import ModelValidationError
 from mlserver.parallel.errors import InferencePoolUnavailable
 from mlserver.parallel.registry import InferencePoolRegistry
 from mlserver.registry import MultiModelRegistry
+from mlserver.settings import ModelSettings
+from mlserver.types import InferenceRequest
 from tests.fixtures import SumModel
 
 
@@ -38,6 +43,50 @@ def local_environment_tarball(tmp_path):
         marker.size = 4
         archive.addfile(marker, io.BytesIO(b"live"))
     return tarball
+
+
+@pytest.mark.parametrize("environment_source", ["path", "tarball"])
+@pytest.mark.parametrize("environment_first", [False, True])
+async def test_conflicting_pool_id_keeps_existing_pool_serving(
+    development_mode: None,
+    inference_pool_registry: InferencePoolRegistry,
+    sum_model_settings: ModelSettings,
+    inference_request: InferenceRequest,
+    local_environment_tarball: Path,
+    tmp_path: Path,
+    environment_source: str,
+    environment_first: bool,
+) -> None:
+    environment = sum_model_settings.model_copy(deep=True)
+    environment.name = "environment-model"
+    named = sum_model_settings.model_copy(deep=True)
+    named.name = "named-model"
+    assert environment.parameters is not None and named.parameters is not None
+    if environment_source == "path":
+        path = tmp_path / "environment"
+        _extract_env(str(local_environment_tarball), str(path))
+        environment.parameters.environment_path = str(path)
+        key = await compute_hash_of_string(str(path))
+    else:
+        environment.parameters.environment_tarball = str(local_environment_tarball)
+        key = await compute_hash_of_file(str(local_environment_tarball))
+    named.parameters.inference_pool_gid = key
+    first, second = (environment, named) if environment_first else (named, environment)
+
+    healthy = await inference_pool_registry.load_model(SumModel(first))
+    original = inference_pool_registry._pools[key]
+    workers = {pid: weakref.ref(worker) for pid, worker in original._workers.items()}
+    before = await healthy.predict(inference_request)
+    with pytest.raises(ModelValidationError, match="Conflicting inference pool"):
+        await inference_pool_registry.load_model(SumModel(second))
+
+    assert inference_pool_registry._pools == {key: original}
+    assert not inference_pool_registry._failed_pools
+    assert original._workers == {pid: worker() for pid, worker in workers.items()}
+    assert list(original._worker_registry.models) == [first]
+    after = await healthy.predict(inference_request)
+    assert after.model_name == first.name
+    assert after.outputs == before.outputs
 
 
 async def test_tarball_reuse_survives_old_frontend_collection_and_restart(

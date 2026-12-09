@@ -6,14 +6,15 @@ Accepted
 
 ## Context
 
-Python's Global Interpreter Lock (GIL) prevents true CPU parallelism within
-a single process.  For CPU-bound inference workloads (e.g., scikit-learn,
-XGBoost), this means that multiple concurrent requests are effectively
-serialised, limiting throughput.
+CPython's Global Interpreter Lock (GIL) serialises execution of Python
+bytecode within an interpreter. This can limit throughput for workloads
+that spend much of their time running Python code. Native runtimes can
+release the GIL and use multiple CPU threads.
 
 Options considered:
 
-1. **Threading** — blocked by the GIL for CPU-bound work.
+1. **Threading** — the GIL limits parallelism for CPU-bound Python bytecode
+   within one interpreter.
 2. **`concurrent.futures.ProcessPoolExecutor`** — simple but lacks model
    lifecycle management (load/unload per worker).
 3. **Custom multiprocessing workers with message queues** — full control over
@@ -32,13 +33,13 @@ coordinated by a `Dispatcher` and `InferencePool`:
 - Workers return `ModelResponseMessage` on a shared response queue.
 - The `Dispatcher` maps response messages back to `asyncio.Future`s in the
   main process.
-- Crashed workers are automatically detected via SIGCHLD, replaced, and all
-  models are reloaded into the replacement worker.
+- MLServer detects crashed workers via SIGCHLD. The owning pool starts a
+  replacement and reloads the models assigned to that pool.
 
-The `InferencePoolRegistry` extends this with environment isolation: models
-that declare a custom `environment_tarball` or `environment_path` are loaded
-in a dedicated pool with its own set of workers running inside that Python
-environment.
+The `InferencePoolRegistry` also isolates custom Python environments. For
+models declaring an `environment_tarball` or `environment_path`, the
+environment identity and optional group ID determine which pool they share.
+Each pool runs its workers in the selected Python environment.
 
 ## Consequences
 
@@ -51,8 +52,8 @@ environment.
 - Transparent to the model author — the `MLModel` API is unchanged.
 
 **Trade-offs:**
-- Each worker loads its own copy of the model, multiplying memory usage by
-  `parallel_workers`.
+- Each worker loads its own copy of the models assigned to its pool. Increasing
+  `parallel_workers` increases the number of loaded copies per pool.
 - IPC overhead for serialising requests/responses through `Queue`s.
 - Workers ignore SIGINT/SIGTERM (the main process coordinates shutdown),
   which can complicate debugging.

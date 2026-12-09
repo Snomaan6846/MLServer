@@ -83,9 +83,8 @@ class MLModel:
     async def load(self) -> bool:
         """
         Method responsible for loading the model from a model artefact.
-        This method will be called on each of the parallel workers (when
-        :doc:`parallel inference </user-guide/parallel-inference>`) is
-        enabled).
+        For a model using :doc:`parallel inference </user-guide/parallel-inference>`,
+        MLServer calls this method on each worker in the model's pool.
         A return value of ``True`` means runtime loading succeeded. Public
         readiness of a parallel model also requires an eligible worker.
 
@@ -108,12 +107,12 @@ class MLModel:
         self, payloads: AsyncIterator[InferenceRequest]
     ) -> AsyncIterator[InferenceResponse]:
         """
-        Method responsible for running generation on the model, streaming a set
-        of responses back to the client.
+        By default, run :meth:`predict` on the first request and yield its
+        response. For a model using parallel inference, the fallback sends that
+        request to a worker.
 
-
-        **This method can be overriden to implement your custom inference
-        logic.**
+        Override this method to implement custom streaming. To use that
+        implementation, run the model in the main server process.
         """
         yield await self.predict((await payloads.__anext__()))
 
@@ -128,9 +127,8 @@ class MLModel:
         """
         Method responsible for unloading the model, freeing any resources (e.g.
         CPU memory, GPU memory, etc.).
-        This method will be called on each of the parallel workers (when
-        :doc:`parallel inference </user-guide/parallel-inference>`) is
-        enabled).
+        For a model using :doc:`parallel inference </user-guide/parallel-inference>`,
+        MLServer calls this method on each worker in the model's pool.
         A return value of ``True`` will mean the model is now unloaded.
 
         **This method can be overriden to implement your custom unload

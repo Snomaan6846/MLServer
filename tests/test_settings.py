@@ -14,6 +14,11 @@ import mlserver.settings as mlserver_settings
 from .conftest import TESTDATA_PATH, TESTS_PATH
 
 
+def test_negative_server_worker_count_is_rejected():
+    with pytest.raises(ValidationError, match="parallel_workers"):
+        Settings(parallel_workers=-1)
+
+
 def test_model_settings_rejects_empty_name():
     with pytest.raises(ValidationError):
         ModelSettings(name="", implementation="tests.fixtures.SumModel")

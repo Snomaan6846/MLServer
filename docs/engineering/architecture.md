@@ -436,25 +436,30 @@ Each `Worker` is a `multiprocessing.Process` that:
    in each worker).
 4. Runs a `select()` loop on two queues: `_requests` (inference) and
    `_model_updates` (load/unload).
-5. On unexpected exit, the `InferencePoolRegistry` detects SIGCHLD, spawns a
-   replacement worker, and reloads all models from the `WorkerRegistry`.
+5. On unexpected exit, the `InferencePoolRegistry` detects SIGCHLD and reports
+   the exit to all pools. The owning pool starts a replacement with its own
+   settings and reloads its committed models from its `WorkerRegistry`.
 
 ### Dispatcher
 
-The `Dispatcher` runs in the main process and:
+Each pool has a `Dispatcher` that runs in the main process and:
 
 - Routes `ModelRequestMessage` to workers via round-robin.
 - Listens on the shared `_responses` queue for `ModelResponseMessage`.
 - Resolves the corresponding `asyncio.Future` to return the result to the
   caller.
-- Handles `ModelUpdateMessage` (load/unload) by broadcasting to all workers.
+- Handles `ModelUpdateMessage` (load/unload) by broadcasting to all workers
+  in that pool.
 
 ### Environment Isolation
 
-The `InferencePoolRegistry` manages multiple `InferencePool` instances, each
-associated with a Python environment (extracted from a tarball or an existing
-path). Models sharing the same environment share the same pool. The default
-pool uses the server's own Python environment.
+The `InferencePoolRegistry` assigns parallel models to pools using their
+environment and optional `parameters.inference_pool_gid`. In the server's
+Python environment, models with no group ID or an empty group ID use the
+default pool. Models with the same nonempty group ID share a named pool.
+For a custom environment (a tarball or an existing path), the environment
+identity and group ID together determine the pool. Within that environment,
+an empty group ID and no group ID select separate pools.
 
 ---
 
@@ -781,7 +786,7 @@ variables, `.env` files, and JSON configuration files.
 
 | Setting | Default | Effect |
 |---------|---------|--------|
-| `parallel_workers` | 1 | Number of multiprocessing workers (1 = disabled) |
+| `parallel_workers` | 1 | Worker processes per pool. Zero disables parallel inference. Negative server values are rejected. |
 | `max_batch_size` | 0 | Adaptive batching batch size (0 = disabled) |
 | `max_batch_time` | 0.0 | Adaptive batching time window in seconds |
 | `strict_readiness` | true | If true, all models in the registry must be ready. If false, model readiness is ignored after startup; an empty registry follows `empty_registry_readiness` |
