@@ -1,9 +1,12 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from time import perf_counter
+import numpy as np
 from prometheus_client import (
     Counter,
     Summary,
 )
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 from ..model import MLModel
 from ..errors import ModelNotReady
@@ -21,21 +24,35 @@ from ..types import (
 from ..middleware import InferenceMiddlewares
 from ..cloudevents import CloudEventsMiddleware
 from ..utils import generate_uuid
-from ..cache import ResponseCache, LocalCache
+
+
+@dataclass
+class _InferenceMetrics:
+    enabled: bool = True
+    excluded_duration: float = 0.0
+    inference_succeeded: bool = False
 
 
 class DataPlane:
     """
     Internal implementation of handlers, used by both the gRPC and REST
     servers.
+
+    It also tracks startup completion. Until `startup_complete()` is called,
+    the readiness check reports not ready.
     """
 
-    def __init__(self, settings: Settings, model_registry: MultiModelRegistry):
+    def __init__(
+        self,
+        settings: Settings,
+        model_registry: MultiModelRegistry,
+        *,
+        inference_metrics: bool = True,
+    ):
         self._settings = settings
         self._model_registry = model_registry
-        self._response_cache = None
-        if settings.cache_enabled:
-            self._response_cache = self._create_response_cache()
+        self._inference_metrics_enabled = inference_metrics
+        self._startup_complete = False
         self._inference_middleware = InferenceMiddlewares(
             CloudEventsMiddleware(settings)
         )
@@ -57,12 +74,42 @@ class DataPlane:
             ["model", "version"],
         )
 
+    @property
+    def is_startup_complete(self) -> bool:
+        """
+        Whether the initial server startup has completed.
+
+        The readiness check reports not ready until startup is marked complete,
+        regardless of the readiness settings. This prevents traffic from being
+        routed to the server before the initial startup phase actions have
+        completed.
+        """
+        return self._startup_complete
+
+    def startup_complete(self) -> None:
+        """
+        Mark that the initial server startup has completed.
+
+        This should only be called by the server's main startup process after all
+        initial models have been loaded. From then on, the readiness check
+        follows `strict_readiness` and `empty_registry_readiness`.
+        """
+        self._startup_complete = True
+
     async def live(self) -> bool:
         return True
 
     async def ready(self) -> bool:
+        """
+        Server readiness.
+
+        Never ready before startup completes. After that,
+        `empty_registry_readiness` decides what an empty registry means, and
+        `strict_readiness` decides whether the state of the loaded models is
+        taken into account.
+        """
         # Return false if startup has not completed
-        if not self._model_registry.is_startup_complete:
+        if not self._startup_complete:
             return False
 
         # Fetch models from the registry
@@ -74,19 +121,24 @@ class DataPlane:
 
         # Apply strict or lenient readiness mode based on setting
         if self._settings.strict_readiness:
-            # Strict mode: ALL models must be ready
-            return all(model.ready for model in models)
+            # Strict mode (V2 protocol compliant): ALL models must be ready
+            return all(model._is_serving for model in models)
         else:
-            # Lenient mode: AT LEAST ONE model must be ready
-            return any(model.ready for model in models)
+            # Lenient mode: model state is ignored so that a model that is still
+            # loading doesn't block traffic to any other loaded models or new
+            # model lifecycle requests.
+            return True
 
     async def model_ready(self, name: str, version: str | None = None) -> bool:
         model = await self._model_registry.get_model(name, version)
-        return model.ready
+        return model._is_serving
 
     async def metadata(self) -> MetadataServerResponse:
         # Built-in extensions that are always available
         builtin_extensions = ["model_repository", "runtime_security"]
+        if self._settings.rest_binary_tensor:
+            # KServe v2 Binary Tensor Data Extension
+            builtin_extensions.append("binary_tensor_data")
         # Combine with user-configured extensions
         all_extensions = builtin_extensions + self._settings.extensions
         return MetadataServerResponse(
@@ -133,29 +185,10 @@ class DataPlane:
         name: str,
         version: str | None = None,
     ) -> InferenceResponse:
-        # need to cache the payload here since it
-        # will be modified in the context manager
-        if self._response_cache is not None:
-            cache_key = payload.model_dump_json()
-
         async with self._infer_contextmanager(name, version) as model:
             payload = self._prepare_payload(payload, model)
 
-            if (
-                self._response_cache is not None
-                and model.settings.cache_enabled is not False
-            ):
-                cache_value = await self._response_cache.lookup(cache_key)
-                if cache_value != "":
-                    prediction = InferenceResponse.model_validate_json(cache_value)
-                else:
-                    prediction = await model.predict(payload)
-                    # ignore cache insertion error if any
-                    await self._response_cache.insert(
-                        cache_key, prediction.model_dump_json()
-                    )
-            else:
-                prediction = await model.predict(payload)
+            prediction = await model.predict(payload)
 
             # Ensure ID matches
             prediction.id = payload.id
@@ -168,7 +201,6 @@ class DataPlane:
         name: str,
         version: str | None = None,
     ) -> AsyncIterator[InferenceResponse]:
-        # TODO: Implement cache for stream
 
         async with self._infer_contextmanager(name, version) as model:
             # we need to get the first payload to get the ID
@@ -185,9 +217,33 @@ class DataPlane:
                 )
                 yield prediction
 
+    @staticmethod
+    def _has_array_inputs(payload: InferenceRequest) -> bool:
+        """Whether any input carries an ndarray payload.
+
+        Binary REST requests (like gRPC raw input buffers) hand compact
+        NumPy views to the model path.  List-based adaptive batching
+        cannot merge them, so they are restored to the public list
+        representation before batching.
+        """
+        return any(
+            isinstance(getattr(tensor.data, "root", tensor.data), np.ndarray)
+            for tensor in payload.inputs
+        )
+
     def _prepare_payload(
         self, payload: InferenceRequest, model: MLModel
     ) -> InferenceRequest:
+        if (model.settings.max_batch_size or model.settings.max_batch_time) and (
+            self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+        ):
+            from ..grpc.buffers import restore_list_inputs
+
+            # Batching merges the public list representation. Keep compact
+            # NumPy buffers on the measured unbatched path (gRPC raw input
+            # buffers and REST binary tensors alike), while preserving the
+            # existing batching contract without changing the batcher.
+            restore_list_inputs(payload)
         if payload.id is None:
             payload.id = generate_uuid()
 
@@ -215,32 +271,52 @@ class DataPlane:
             payload = self._prepare_payload(payload, model)
             yield payload
 
+    @contextmanager
+    def _infer_metrics(
+        self, name: str, version: str | None
+    ) -> Iterator[_InferenceMetrics]:
+        # Raw REST learns whether the body is valid from the worker's reply.
+        # Defer recording until that is known; schema errors never entered the
+        # standard DataPlane and must not become inference failures here.
+        observation = _InferenceMetrics(enabled=self._inference_metrics_enabled)
+        started = perf_counter()
+        try:
+            yield observation
+        except BaseException as error:
+            # Match count_exceptions(): caller cancellation is not an inference
+            # failure, but a completed timing observation still belongs to it.
+            if observation.enabled:
+                if observation.inference_succeeded:
+                    self._ModelInferRequestSuccess.labels(
+                        model=name, version=version
+                    ).inc()
+                elif isinstance(error, Exception):
+                    self._ModelInferRequestFailure.labels(
+                        model=name, version=version
+                    ).inc()
+            raise
+        else:
+            if observation.enabled:
+                self._ModelInferRequestSuccess.labels(model=name, version=version).inc()
+        finally:
+            if observation.enabled:
+                elapsed = max(
+                    0.0, perf_counter() - started - observation.excluded_duration
+                )
+                self._ModelInferRequestDuration.labels(
+                    model=name, version=version
+                ).observe(elapsed)
+
     @asynccontextmanager
     async def _infer_contextmanager(
         self,
         name: str,
         version: str | None = None,
     ) -> AsyncIterator[MLModel]:
-
-        infer_duration = self._ModelInferRequestDuration.labels(
-            model=name, version=version
-        ).time()
-        infer_errors = self._ModelInferRequestFailure.labels(
-            model=name, version=version
-        ).count_exceptions()
-
-        with infer_duration, infer_errors:
+        with self._infer_metrics(name, version):
             model = await self._model_registry.get_model(name, version)
             if not model.ready:
                 raise ModelNotReady(name, version)
 
             with model_context(model.settings):
                 yield model
-
-            self._ModelInferRequestSuccess.labels(model=name, version=version).inc()
-
-    def _create_response_cache(self) -> ResponseCache:
-        return LocalCache(size=self._settings.cache_size)
-
-    def _get_response_cache(self) -> ResponseCache | None:
-        return self._response_cache

@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from .codecs import (
@@ -50,6 +50,7 @@ class MLModel:
 
     def __init__(self, settings: ModelSettings):
         self._settings = settings
+        self._on_load_failed: Callable[[], None] = lambda: None
         self._inputs_index: dict[str, MetadataTensor] = {}
 
         self._inputs_index = _generate_metadata_index(self._settings.inputs)
@@ -58,6 +59,11 @@ class MLModel:
         self.ready = False
         self._mlserver_log_level = get_log_level()
         self._configure_framework_logger()
+
+    @property
+    def _is_serving(self) -> bool:
+        """Whether this model currently has confirmed capacity for inference."""
+        return self.ready
 
     def _configure_framework_logger(self) -> None:
         """Configure framework-specific logging to match MLServer's log level.
@@ -80,8 +86,8 @@ class MLModel:
         This method will be called on each of the parallel workers (when
         :doc:`parallel inference </user-guide/parallel-inference>`) is
         enabled).
-        Its return value will represent the model's readiness status.
-        A return value of ``True`` will mean the model is ready.
+        A return value of ``True`` means runtime loading succeeded. Public
+        readiness of a parallel model also requires an eligible worker.
 
         **This method can be overriden to implement your custom load
         logic.**
@@ -110,6 +116,13 @@ class MLModel:
         logic.**
         """
         yield await self.predict((await payloads.__anext__()))
+
+    def _load_complete(self) -> None:
+        """Internal notification after all registry load hooks have succeeded."""
+
+    def _load_failed(self) -> None:
+        """Internal notification that registry preparation was abandoned."""
+        self._on_load_failed()
 
     async def unload(self) -> bool:
         """

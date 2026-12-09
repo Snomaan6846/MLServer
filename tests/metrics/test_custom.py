@@ -9,7 +9,7 @@ from mlserver.server import MLServer
 from mlserver.model import MLModel
 from mlserver.settings import ModelSettings
 from mlserver.types import InferenceRequest, InferenceResponse
-from mlserver.metrics.context import SELDON_MODEL_NAME_LABEL
+from mlserver.metrics.context import MODEL_NAME_LABEL
 
 from ..utils import RESTClient
 from .utils import MetricsClient, find_metric
@@ -57,6 +57,7 @@ async def test_db_files(
     ipr = mlserver._inference_pool_registry
     assert ipr is not None
     default_pool = ipr._default_pool
+    assert default_pool is not None
     for pid in default_pool._workers:
         db_file = os.path.join(mlserver._settings.metrics_dir, f"histogram_{pid}.db")
         assert await path.isfile(db_file)
@@ -88,5 +89,5 @@ async def test_custom_metrics(
 
     last_bucket = custom_metric.samples[-1]
     assert last_bucket.value == expected_value
-    assert SELDON_MODEL_NAME_LABEL in last_bucket.labels
-    assert last_bucket.labels[SELDON_MODEL_NAME_LABEL] == custom_metrics_model.name
+    assert MODEL_NAME_LABEL in last_bucket.labels
+    assert last_bucket.labels[MODEL_NAME_LABEL] == custom_metrics_model.name

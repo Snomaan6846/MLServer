@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from pytest_lazyfixture import lazy_fixture
 
@@ -5,13 +7,20 @@ from httpx import AsyncClient
 from httpx_sse import aconnect_sse
 
 from mlserver import __version__
+from mlserver.batching.adaptive import AdaptiveBatcher
+from mlserver.handlers import DataPlane
 from mlserver.settings import ModelSettings
 from mlserver.model import MLModel
+from mlserver.parallel.errors import NoWorkersAvailable
+from mlserver.parallel.model import ParallelModel
+from mlserver.registry import MultiModelRegistry
 from mlserver.types import (
     InferenceRequest,
     InferenceResponse,
     MetadataServerResponse,
     MetadataModelResponse,
+    Parameters,
+    RequestInput,
     TensorData,
     RepositoryIndexRequest,
 )
@@ -19,6 +28,8 @@ from mlserver.cloudevents import (
     CLOUDEVENTS_HEADER_SPECVERSION_DEFAULT,
     CLOUDEVENTS_HEADER_SPECVERSION,
 )
+
+from ..fixtures import EchoModel
 
 
 async def test_live(rest_client: AsyncClient):
@@ -136,6 +147,107 @@ async def test_infer(
     assert prediction.outputs[0].data == TensorData(root=[6])
 
 
+async def test_infer_returns_503_when_no_worker_is_eligible(
+    rest_client: AsyncClient,
+    data_plane: DataPlane,
+    sum_model_settings,
+    inference_request,
+    mocker,
+):
+    model = await data_plane._model_registry.get_model(sum_model_settings.name)
+    mocker.patch.object(model, "predict", side_effect=NoWorkersAvailable)
+    response = await rest_client.post(
+        f"/v2/models/{sum_model_settings.name}/versions/"
+        f"{sum_model_settings.version}/infer",
+        json=inference_request.model_dump(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "No workers are currently available to handle requests."
+    }
+
+
+async def test_infer_returns_503_when_real_pool_has_no_ready_workers(
+    rest_client: AsyncClient,
+    data_plane: DataPlane,
+    sum_model_settings: ModelSettings,
+    inference_request: InferenceRequest,
+):
+    model = await data_plane._model_registry.get_model(sum_model_settings.name)
+    assert isinstance(model, ParallelModel)
+    dispatcher = model._dispatcher
+    # Keep the real pool and REST path, but make every worker in this pool
+    # ineligible for this request. Restore the dispatcher state before teardown.
+    ready_workers = dispatcher._ready_workers.copy()
+    dispatcher._ready_workers.clear()
+    dispatcher._reset_round_robin()
+
+    try:
+        response = await asyncio.wait_for(
+            rest_client.post(
+                f"/v2/models/{sum_model_settings.name}/versions/"
+                f"{sum_model_settings.version}/infer",
+                json=inference_request.model_dump(),
+            ),
+            timeout=5,
+        )
+    finally:
+        dispatcher._ready_workers.clear()
+        dispatcher._ready_workers.update(ready_workers)
+        dispatcher._reset_round_robin()
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "No workers are currently available to handle requests."
+    }
+
+
+async def test_infer_single_adaptive_batch_preserves_output_parameters(
+    rest_client: AsyncClient, model_registry: MultiModelRegistry
+):
+    model_settings = ModelSettings(
+        name="echo-model",
+        implementation=EchoModel,
+        parallel_workers=0,
+        max_batch_size=32,
+        max_batch_time=0.01,
+    )
+    request = InferenceRequest(
+        inputs=[
+            RequestInput(
+                name="docs",
+                datatype="INT32",
+                shape=[2],
+                data=[10, 11],
+                parameters=Parameters(id="123", tags=["123", "456"], count=123),
+            )
+        ]
+    )
+
+    await model_registry.load(model_settings)
+    try:
+        model = await model_registry.get_model(model_settings.name)
+        assert AdaptiveBatcher.get_batcher(model) is not None
+
+        response = await rest_client.post(
+            "/v2/models/echo-model/infer", json=request.model_dump()
+        )
+
+        assert response.status_code == 200
+        prediction = InferenceResponse.model_validate(response.json())
+        output = prediction.outputs[0]
+        assert output.data == TensorData(root=[10, 11])
+        assert output.parameters is not None
+        assert output.parameters.model_dump(exclude_none=True) == {
+            "id": "123",
+            "tags": ["123", "456"],
+            "count": 123,
+        }
+    finally:
+        await model_registry.unload(model_settings.name)
+
+
 @pytest.mark.parametrize("sum_model", [lazy_fixture("text_model")])
 @pytest.mark.parametrize(
     "model_name,model_version", [("text-model", "v1.2.3"), ("text-model", None)]
@@ -216,18 +328,86 @@ async def test_infer_error(
     assert response.json()["error"] == "Model my-model with version v0 not found"
 
 
-async def test_model_repository_index(
-    rest_client: AsyncClient, repository_index_request: RepositoryIndexRequest
+async def test_model_repository_index_excludes_registry_models_by_default(
+    rest_client: AsyncClient,
+    repository_index_request: RepositoryIndexRequest,
+    model_registry,
+    sum_model_settings: ModelSettings,
 ):
-    endpoint = "/v2/repository/index"
-    response = await rest_client.post(
-        endpoint, json=repository_index_request.model_dump()
-    )
+    registry_only_settings = sum_model_settings.copy(deep=True)
+    registry_only_settings.name = "registry-only-model"
+    await model_registry.load(registry_only_settings)
+
+    try:
+        response = await rest_client.post(
+            "/v2/repository/index",
+            json=repository_index_request.model_dump(
+                exclude={"include_registry_models"}
+            ),
+        )
+    finally:
+        await model_registry.unload(registry_only_settings.name)
 
     assert response.status_code == 200
+    assert [model["name"] for model in response.json()] == [sum_model_settings.name]
 
-    models = response.json()
-    assert len(models) == 1
+
+async def test_model_repository_index_includes_registry_models(
+    rest_client: AsyncClient,
+    repository_index_request: RepositoryIndexRequest,
+    model_registry,
+    sum_model_settings: ModelSettings,
+):
+    registry_only_settings = sum_model_settings.copy(deep=True)
+    registry_only_settings.name = "registry-only-model"
+    await model_registry.load(registry_only_settings)
+    repository_index_request.include_registry_models = True
+
+    try:
+        response = await rest_client.post(
+            "/v2/repository/index",
+            json=repository_index_request.model_dump(),
+        )
+    finally:
+        await model_registry.unload(registry_only_settings.name)
+
+    assert response.status_code == 200
+    assert {model["name"] for model in response.json()} == {
+        sum_model_settings.name,
+        registry_only_settings.name,
+    }
+
+
+@pytest.mark.parametrize("ready", [False, True])
+async def test_model_repository_index_ready_filters_selected_models(
+    rest_client: AsyncClient,
+    repository_index_request: RepositoryIndexRequest,
+    model_registry,
+    sum_model_settings: ModelSettings,
+    ready: bool,
+):
+    await model_registry.unload(sum_model_settings.name)
+
+    registry_only_settings = sum_model_settings.copy(deep=True)
+    registry_only_settings.name = "registry-only-model"
+    await model_registry.load(registry_only_settings)
+    repository_index_request.include_registry_models = True
+    repository_index_request.ready = ready
+
+    try:
+        response = await rest_client.post(
+            "/v2/repository/index",
+            json=repository_index_request.model_dump(),
+        )
+    finally:
+        await model_registry.unload(registry_only_settings.name)
+
+    assert response.status_code == 200
+    expected_names = {registry_only_settings.name}
+    if not ready:
+        expected_names.add(sum_model_settings.name)
+
+    assert {model["name"] for model in response.json()} == expected_names
 
 
 async def test_model_repository_unload(
@@ -359,3 +539,24 @@ async def test_runtimes_endpoint_sorted_list(rest_client):
     # Verify list is sorted
     sorted_list = sorted(implementations)
     assert implementations == sorted_list
+
+
+async def test_metadata_advertises_binary_tensor_extension(
+    data_plane: DataPlane, rest_client: AsyncClient
+):
+    """The KServe v2 Binary Tensor Data Extension is discoverable."""
+    data_plane._settings.rest_binary_tensor = True
+    response = await rest_client.get("/v2")
+
+    metadata = MetadataServerResponse.model_validate(response.json())
+    assert "binary_tensor_data" in metadata.extensions
+
+
+async def test_metadata_without_binary_tensor_omits_extension(
+    rest_client: AsyncClient,
+):
+    """The extension stays absent unless the opt-in is enabled."""
+    response = await rest_client.get("/v2")
+
+    metadata = MetadataServerResponse.model_validate(response.json())
+    assert "binary_tensor_data" not in metadata.extensions

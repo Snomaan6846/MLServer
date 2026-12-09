@@ -1,28 +1,118 @@
 import asyncio
+from dataclasses import dataclass, field
 
-from collections import defaultdict
-from collections.abc import Iterator
+from typing import cast, TYPE_CHECKING
+from weakref import WeakKeyDictionary
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from itertools import cycle
 from multiprocessing import Queue
 from concurrent.futures import ThreadPoolExecutor
 from asyncio import Future
 
-from ..utils import schedule_with_callback, generate_uuid
+from ..utils import (
+    defer_cancellation,
+    generate_uuid,
+    schedule_with_callback,
+    with_operation_lock,
+)
 from ..metrics import REGISTRY
 
-from .errors import WorkerStop
+from .errors import WorkerError, WorkerStop, NoWorkersAvailable
 from .worker import Worker
 from .logging import logger
 from .utils import END_OF_QUEUE, cancel_task
+from ..settings import DEFAULT_MODEL_OPERATION_TIMEOUT, DEFAULT_WORKER_START_TIMEOUT
+from ..registry import _LoadOutcome
 from .messages import (
     Message,
     ModelUpdateMessage,
+    ModelUpdateType,
     ModelRequestMessage,
     ModelResponseMessage,
+    ModelLoadSettlementMessage,
 )
 from prometheus_client import Histogram
 
+
+@dataclass
+class DispatchUpdateSettlement:
+    """Aggregated results from broadcasting one model update.
+
+    ``primary_error`` is the first non-worker-stop error that the owning pool
+    must expose to the caller. ``load_outcome`` is independent: it records the
+    aggregate worker-side load result so deferred cancellation can distinguish
+    a confirmed failure from an interrupted or successful load.
+    ``deferred_loads`` counts outstanding diagnostic observations: workers
+    retaining runtime preparation, or stopped workers whose queued results
+    still need to drain. Their settlement is delivered separately.
+    """
+
+    successes: list[ModelResponseMessage]
+    primary_error: BaseException | None = None
+    load_outcome: _LoadOutcome | None = None
+    deferred_loads: int = 0
+    deferred_workers: set[int] = field(default_factory=set)
+
+
+@dataclass
+class _PendingLoadSettlement:
+    callback: Callable[[_LoadOutcome], None]
+    expected: int | None = None
+    expected_workers: set[int] | None = None
+    outcomes: list[_LoadOutcome] = field(default_factory=list)
+    worker_outcomes: dict[int, _LoadOutcome] = field(default_factory=dict)
+    response_ids: set[str] = field(default_factory=set)
+    notified: bool = False
+
+    def add(self, message: ModelLoadSettlementMessage) -> None:
+        outcome = _LoadOutcome(
+            error=message.exception,
+            interrupted=message.interrupted,
+        )
+        if message.worker_pid is None:
+            self.outcomes.append(outcome)
+        else:
+            previous = self.worker_outcomes.get(message.worker_pid)
+            # Parent-generated exit notifications must not overwrite a result
+            # already received. A confirmed rejection also survives duplicates.
+            if previous is None or (
+                not outcome.interrupted
+                and (previous.error is None or previous.interrupted)
+            ):
+                self.worker_outcomes[message.worker_pid] = outcome
+
+    @property
+    def ready(self) -> bool:
+        if self.expected_workers is not None:
+            return self.expected_workers.issubset(self.worker_outcomes)
+        if self.expected is None:
+            return False
+        return len(self.outcomes) >= self.expected
+
+    def aggregate(self) -> _LoadOutcome:
+        outcomes = list(self.worker_outcomes.values()) + self.outcomes
+        confirmed = next(
+            (
+                outcome
+                for outcome in outcomes
+                if outcome.error is not None and not outcome.interrupted
+            ),
+            None,
+        )
+        if confirmed is not None:
+            return confirmed
+        interrupted = next(
+            (outcome for outcome in outcomes if outcome.interrupted), None
+        )
+        if interrupted is not None:
+            return interrupted
+        return _LoadOutcome()
+
+
 QUEUE_METRIC_NAME = "parallel_request_queue"
+
+if TYPE_CHECKING:
+    from .zmq import ParentTransport
 
 
 class AsyncResponses:
@@ -31,10 +121,12 @@ class AsyncResponses:
 
         # _workers_map keeps track of which in-flight requests are being served
         # by each worker
-        self._workers_map: dict[int, set[str]] = defaultdict(set)
+        # Empty groups stay weakly keyed. Deleting after observing an empty
+        # group can erase a request concurrently registered by a foreign loop.
+        self._workers_map: WeakKeyDictionary[Worker, set[str]] = WeakKeyDictionary()
         # _futures_map keeps track of which worker is serving each in-flight
         # request
-        self._futures_map: dict[str, int] = {}
+        self._futures_map: dict[str, Worker] = {}
 
         self.parallel_request_queue_size = self._get_or_create_metric()
 
@@ -44,7 +136,8 @@ class AsyncResponses:
 
         return Histogram(
             QUEUE_METRIC_NAME,
-            "counter of request queue size for workers",
+            "Number of registered response waiters at scheduling time, including "
+            "model updates.",
             registry=REGISTRY,
         )
 
@@ -77,8 +170,11 @@ class AsyncResponses:
         return future
 
     def _track_message(self, message: Message, worker: Worker) -> None:
-        self._futures_map[message.id] = worker.pid  # type: ignore
-        self._workers_map[worker.pid].add(message.id)  # type: ignore
+        self._futures_map[message.id] = worker
+        messages = self._workers_map.get(worker)
+        if messages is None:
+            messages = self._workers_map.setdefault(worker, set())
+        messages.add(message.id)
 
     async def _wait(self, message_id: str) -> ModelResponseMessage:
         future = self._futures[message_id]
@@ -91,92 +187,201 @@ class AsyncResponses:
 
     def _clear_message(self, message_id: str) -> None:
         del self._futures[message_id]
-        worker_pid = self._futures_map.pop(message_id)
-        self._workers_map[worker_pid].remove(message_id)
+        worker = self._futures_map.pop(message_id)
+        messages = self._workers_map[worker]
+        messages.remove(message_id)
 
     def resolve(self, response: ModelResponseMessage):
         """
         Resolve a previously scheduled response future.
         """
         message_id = response.id
-        future = self._futures[message_id]
+        future = self._futures.get(message_id)
+        if future is None or future.done():
+            # Future already cancelled and cleared (e.g. worker crashed after
+            # sending its response) — nothing left to resolve
+            return
 
         # NOTE: Use call_soon_threadsafe to cover cases where `model.predict()`
         # (or other methods) get called from a separate thread (and a separate
         # AsyncIO loop)
         loop = future.get_loop()
+        loop.call_soon_threadsafe(self._complete, future, response)
+
+    @staticmethod
+    def _complete(
+        future: Future[ModelResponseMessage], response: ModelResponseMessage
+    ) -> None:
+        # Cancellation can run after resolve() schedules this callback. Check
+        # at completion time, not only when the response first arrives.
+        if future.done():
+            return
         if response.exception:
-            loop.call_soon_threadsafe(future.set_exception, response.exception)
+            future.set_exception(response.exception)
         else:
-            loop.call_soon_threadsafe(future.set_result, response)
+            future.set_result(response)
+
+    @staticmethod
+    def _fail(future: Future[ModelResponseMessage], error: BaseException) -> None:
+        if not future.done():
+            future.set_exception(error)
+
+    def fail_all(self, error: BaseException) -> None:
+        """Wake inference waiters if the optional response transport fails."""
+        for future in list(self._futures.values()):
+            future.get_loop().call_soon_threadsafe(self._fail, future, error)
 
     def cancel(self, worker: Worker, exit_code: int):
         """
         Cancel in-flight requests for worker (e.g. because it died
         unexpectedly).
         """
-        in_flight = self._workers_map[worker.pid]  # type: ignore
+        in_flight = self._workers_map.get(worker, set())
         if in_flight:
             logger.info(
                 f"Cancelling {len(in_flight)} in-flight requests for "
                 f"worker {worker.pid} which died unexpectedly with "
                 f"exit code {exit_code}..."
             )
-        for message_id in in_flight:
+        # Foreign-loop waiters can clear entries as callbacks are delivered.
+        for message_id in list(in_flight):
             err = WorkerStop(exit_code)
-            future = self._futures[message_id]
+            future = self._futures.get(message_id)
+            if future is None:
+                continue
             loop = future.get_loop()
-            loop.call_soon_threadsafe(future.set_exception, err)
+            loop.call_soon_threadsafe(self._fail, future, err)
 
 
 class Dispatcher:
-    def __init__(self, workers: dict[int, Worker], responses: Queue):
+    def __init__(
+        self,
+        workers: dict[int, Worker],
+        responses: Queue,
+        model_operation_timeout: float = DEFAULT_MODEL_OPERATION_TIMEOUT,
+        worker_start_timeout: float = DEFAULT_WORKER_START_TIMEOUT,
+    ):
         self._responses = responses
         self._workers = workers
+        self._model_operation_timeout = model_operation_timeout
+        self._worker_start_timeout = worker_start_timeout
+        self._ready_workers = dict(workers)
         self._workers_round_robin = self._reset_round_robin()
         self._worker_starting_lock = asyncio.Lock()
         self._active = False
-        self._process_responses_task = None
+        self._process_responses_task: asyncio.Task | None = None
         self._executor = ThreadPoolExecutor()
         self._async_responses = AsyncResponses()
+        self._transport: ParentTransport | None = None
+        # The normal update response can settle before a worker's retained
+        # model.load() task. These short-lived correlations deliver that final
+        # outcome without making transport state the registry's diagnostic
+        # authority.
+        self._pending_load_settlements: dict[str, _PendingLoadSettlement] = {}
+        # Ordinary update waiters can be failed by worker revocation before
+        # their queued replies are read. Retain only observed load reply IDs
+        # so their runtime outcomes still reach the same diagnostic owner.
+        self._load_responses: dict[str, tuple[str, int]] = {}
+
+    @property
+    def has_ready_workers(self) -> bool:
+        """Read routing eligibility without selecting a worker."""
+        return bool(self._ready_workers) and (
+            self._transport is None or self._transport.can_send
+        )
 
     def _reset_round_robin(self) -> Iterator[int]:
-        worker_pids = list(self._workers.keys())
+        worker_pids = list(self._ready_workers.keys())
         self._workers_round_robin = cycle(worker_pids)
         return self._workers_round_robin
 
-    async def on_worker_start(self, worker: Worker):
+    @with_operation_lock(lambda self, *args, **kwargs: self._worker_starting_lock)
+    @defer_cancellation(lambda self, *args, **kwargs: self._worker_start_timeout)
+    async def on_worker_start(
+        self,
+        worker: Worker,
+        init_coro: Awaitable[None] | None = None,
+    ):
         """
         Handler for workers who have just started but are still not ready to
-        receive traffic.
-        This is used for workers that got restarted and need to reload all
-        models.
+        receive traffic. Holds the lock throughout init_coro (Phase 1/2 model
+        replay) so no concurrent dispatch_update can reach the worker in an
+        inconsistent state during initialization.
         """
-        # Lock while worker is coming up to ensure no model updates get lost in
-        # translation
-        async with self._worker_starting_lock:
-            self._workers[worker.pid] = worker  # type: ignore
+        self._workers[worker.pid] = worker  # type: ignore
+        if init_coro is not None:
+            await init_coro
 
     def on_worker_ready(self, worker: Worker):
         """
         Handler for workers who are now ready to receive traffic.
         """
+        self._ready_workers[worker.pid] = worker  # type: ignore
         self._reset_round_robin()
+
+    def revoke_worker(self, worker: Worker, exit_code: int) -> None:
+        """Remove a worker from routing without settling deferred loads."""
+        pid = worker.pid
+        if pid is not None and self._workers.get(pid) is worker:
+            del self._workers[pid]
+
+        if pid is not None and self._ready_workers.get(pid) is worker:
+            del self._ready_workers[pid]
+
+        self._reset_round_robin()
+        try:
+            if self._transport is not None and pid is not None:
+                self._transport.forget_worker(worker, exit_code)
+        finally:
+            # Socket retirement can fail after routing has been revoked. The
+            # response waiters still need this incarnation's terminal result.
+            self._async_responses.cancel(worker, exit_code)
 
     def on_worker_stop(self, worker: Worker, exit_code: int):
         """
-        Handler used for workers who stopped unexpectedly and there need to be
-        removed from the round robin rotation.
+        Handler for workers that stopped unexpectedly. Removes the worker from
+        the active pool, resets the round-robin iterator, and cancels all
+        in-flight requests assigned to that worker.
+
+        Process exit does not mean its queued responses have been consumed.
+        Retire deferred obligations only after the reader reaches the marker
+        placed behind those responses. Pool shutdown drains the whole channel.
         """
         pid = worker.pid
-        if pid in self._workers:
-            del self._workers[pid]
+        try:
+            self.revoke_worker(worker, exit_code)
+        finally:
+            if pid is not None:
+                self.retire_worker_load_settlements(pid)
 
-        self._reset_round_robin()
-        self._async_responses.cancel(worker, exit_code)
+    def retire_worker_load_settlements(self, worker_pid: int) -> None:
+        """After confirmed exit, enqueue retirement behind queued results."""
+        for settlement_id, pending in list(self._pending_load_settlements.items()):
+            if (
+                pending.expected_workers is not None
+                and worker_pid not in pending.expected_workers
+            ):
+                continue
+            # Reuse the settlement channel as an ordered exit marker. Its
+            # original update ID cannot retire a new incarnation's load,
+            # even if that process reuses the same PID.
+            self._responses.put(
+                ModelLoadSettlementMessage(
+                    id=settlement_id, worker_pid=worker_pid, interrupted=True
+                )
+            )
 
     def start(self):
         self._active = True
+        reply = getattr(self._responses, "_zmq_reply_endpoint", None)
+        if reply is not None and self._transport is None:
+            from .zmq import ParentTransport
+
+            self._transport = ParentTransport(reply)
+        if self._transport is not None:
+            self._transport.start(
+                self._resolve_response, self._async_responses.fail_all
+            )
         self._process_responses_task = schedule_with_callback(
             self._process_responses(), self._process_responses_cb
         )
@@ -189,6 +394,10 @@ class Dispatcher:
             # restart
             return
         except Exception:
+            if not self._active:
+                # A failure already queued when close started must not create
+                # a new reader after its executor has been shut down.
+                return
             logger.exception("Response processing loop crashed. Restarting the loop...")
             # If process loop crashed, restart it
             self.start()
@@ -196,7 +405,9 @@ class Dispatcher:
     async def _process_responses(self):
         logger.debug("Starting response processing loop...")
         loop = asyncio.get_running_loop()
-        while self._active:
+        # Shutdown disables restart via _active, but the reader must continue
+        # through queued results until the terminal sentinel is consumed.
+        while True:
             response = await loop.run_in_executor(self._executor, self._responses.get)
 
             # If the queue gets terminated, detect the "sentinel value" and
@@ -204,12 +415,130 @@ class Dispatcher:
             if response is END_OF_QUEUE:
                 return
 
+            self._resolve_response(response)
+
+    def _resolve_response(
+        self, response: ModelResponseMessage | ModelLoadSettlementMessage
+    ) -> None:
+        if isinstance(response, ModelLoadSettlementMessage):
+            self._resolve_load_settlement(response)
+        else:
+            load = self._load_responses.pop(response.id, None)
+            if load is not None:
+                settlement_id, worker_pid = load
+                pending = self._pending_load_settlements.get(settlement_id)
+                if pending is not None:
+                    pending.response_ids.discard(response.id)
+                    error = response.exception
+                    if not (
+                        isinstance(error, WorkerError) and error._settlement_pending
+                    ):
+                        self._resolve_load_settlement(
+                            ModelLoadSettlementMessage(
+                                id=settlement_id,
+                                worker_pid=worker_pid,
+                                exception=error,
+                                interrupted=(
+                                    isinstance(error, asyncio.CancelledError)
+                                    or getattr(error, "_interrupted", False)
+                                ),
+                            )
+                        )
             self._async_responses.resolve(response)
+
+    def register_load_settlement(
+        self, settlement_id: str, callback: Callable[[_LoadOutcome], None]
+    ) -> None:
+        self._pending_load_settlements[settlement_id] = _PendingLoadSettlement(
+            callback=callback
+        )
+
+    def configure_load_settlement(
+        self,
+        settlement_id: str,
+        expected: int,
+        workers: set[int] | None = None,
+    ) -> None:
+        pending = self._pending_load_settlements.get(settlement_id)
+        if pending is None:
+            return
+        if expected <= 0:
+            self.forget_load_settlement(settlement_id)
+            return
+        if workers is not None:
+            pending.expected_workers = set(workers)
+        else:
+            pending.expected = expected
+        self._finish_load_settlement(settlement_id, pending)
+
+    def forget_load_settlement(self, settlement_id: str) -> None:
+        pending = self._pending_load_settlements.pop(settlement_id, None)
+        if pending is not None:
+            for response_id in pending.response_ids:
+                self._load_responses.pop(response_id, None)
+
+    def invalidate_load_settlements(self) -> None:
+        """Preserve received outcomes and interrupt missing ones at terminal close."""
+        for settlement_id, pending in list(self._pending_load_settlements.items()):
+            if pending.expected_workers is not None:
+                for worker_pid in pending.expected_workers:
+                    pending.worker_outcomes.setdefault(
+                        worker_pid, _LoadOutcome(interrupted=True)
+                    )
+            else:
+                if not pending.outcomes:
+                    pending.outcomes.append(_LoadOutcome(interrupted=True))
+                pending.expected = len(pending.outcomes)
+            self._finish_load_settlement(settlement_id, pending)
+
+    def _resolve_load_settlement(self, message: ModelLoadSettlementMessage) -> None:
+        pending = self._pending_load_settlements.get(message.id)
+        if pending is None:
+            return
+        pending.add(message)
+        self._finish_load_settlement(message.id, pending)
+
+    def _finish_load_settlement(
+        self, settlement_id: str, pending: _PendingLoadSettlement
+    ) -> None:
+        if self._pending_load_settlements.get(settlement_id) is not pending:
+            return
+        outcome = pending.aggregate()
+        if pending.ready:
+            self.forget_load_settlement(settlement_id)
+        elif (
+            (pending.expected is None and pending.expected_workers is None)
+            or outcome.error is None
+            or outcome.interrupted
+        ):
+            return
+        # A confirmed rejection is final for diagnostics, independently of
+        # remaining worker obligations. Keep those tracked until all settle.
+        if pending.notified:
+            return
+        pending.notified = True
+        try:
+            pending.callback(outcome)
+        except Exception:
+            logger.exception("Deferred model-load settlement callback failed")
 
     async def dispatch_request(
         self, request_message: ModelRequestMessage
     ) -> ModelResponseMessage:
         worker, wpid = self._get_worker()
+        if self._transport is not None:
+            # Register before send: ZeroMQ can suspend and a response may
+            # arrive before send returns, unlike the old Queue.put boundary.
+            future = self._async_responses._schedule(request_message, worker)
+            try:
+                await self._transport.send(worker, request_message)
+            except BaseException:
+                if not future.cancel():
+                    if not future.cancelled():
+                        future.exception()
+                self._async_responses._clear_message(request_message.id)
+                raise
+            return await self._async_responses._wait(request_message.id)
         worker.send_request(request_message)
 
         return await self._async_responses.schedule_and_wait(request_message, worker)
@@ -219,19 +548,125 @@ class Dispatcher:
         Get next available worker.
         By default, this is just a round-robin through all the workers.
         """
-        worker_pid = next(self._workers_round_robin)
-        return self._workers[worker_pid], worker_pid
+        try:
+            worker_pid = next(self._workers_round_robin)
+        except StopIteration:
+            raise NoWorkersAvailable() from None
+        return self._ready_workers[worker_pid], worker_pid
 
+    @with_operation_lock(lambda self, *args, **kwargs: self._worker_starting_lock)
+    @defer_cancellation(lambda self, *args, **kwargs: self._model_operation_timeout)
     async def dispatch_update(
         self, model_update: ModelUpdateMessage
-    ) -> list[ModelResponseMessage]:
-        async with self._worker_starting_lock:
-            return await asyncio.gather(
-                *[
-                    self.dispatch_update_to_worker(worker, model_update)
-                    for worker in self._workers.values()
-                ]
+    ) -> DispatchUpdateSettlement:
+        """Broadcast an update and return all outcomes in one settlement.
+
+        Worker dispatch errors are returned rather than raised so callers that
+        must continue observing the broadcast after cancellation can inspect
+        the final worker results. The owning pool re-raises ``primary_error``
+        for the normal caller path.
+        """
+        # Dispatch to all workers concurrently and wait for results
+        # to ensure state is properly maintained
+        worker_items = list(self._workers.items())
+        results = await asyncio.gather(
+            *[
+                self.dispatch_update_to_worker(worker, model_update)
+                for _, worker in worker_items
+            ],
+            return_exceptions=True,
+        )
+        non_stop = None
+        successes = []
+        for r in results:
+            if isinstance(r, ModelResponseMessage):
+                successes.append(r)
+            elif not isinstance(r, WorkerStop):
+                non_stop = non_stop or r
+
+        load_outcome = self._load_outcome(
+            model_update, results, has_non_stop=non_stop is not None
+        )
+        # Exit/shutdown revocation can replace an unread interrupted reply
+        # with WorkerStop. It does not prove that no preparation was retained.
+        # Keep that worker observed until its queued result or exit marker is
+        # consumed (or channel shutdown invalidates the observation).
+        deferred_workers = {
+            worker_items[index][0]
+            for index, result in enumerate(results)
+            if model_update.update_type == ModelUpdateType.Load
+            and (
+                isinstance(result, WorkerStop)
+                or (isinstance(result, WorkerError) and result._settlement_pending)
             )
+        }
+        deferred_loads = len(deferred_workers)
+
+        # Preserve the first non-stop error for the owner to raise, while also
+        # returning the complete load outcome for deferred cancellation handling.
+        if non_stop:
+            return DispatchUpdateSettlement(
+                successes=successes,
+                primary_error=non_stop,
+                load_outcome=load_outcome,
+                deferred_loads=deferred_loads,
+                deferred_workers=deferred_workers,
+            )
+        # If every worker stopped without returning a successful response, a
+        # load cannot establish model state and must fail so the caller can
+        # roll back. Unload remains successful because the desired state is
+        # already removal.
+        if not successes and model_update.update_type == ModelUpdateType.Load:
+            return DispatchUpdateSettlement(
+                successes=successes,
+                primary_error=NoWorkersAvailable(),
+                load_outcome=load_outcome,
+                deferred_loads=deferred_loads,
+                deferred_workers=deferred_workers,
+            )
+
+        # If at least one result is a success, this means any workers that crashed
+        # will properly recover on replay
+        return DispatchUpdateSettlement(
+            successes=cast(list[ModelResponseMessage], successes),
+            load_outcome=load_outcome,
+            deferred_loads=deferred_loads,
+            deferred_workers=deferred_workers,
+        )
+
+    @staticmethod
+    def _load_outcome(
+        model_update: ModelUpdateMessage,
+        results: Sequence[object],
+        *,
+        has_non_stop: bool,
+    ) -> _LoadOutcome | None:
+        if model_update.update_type != ModelUpdateType.Load:
+            return None
+
+        worker_errors = [
+            result for result in results if isinstance(result, WorkerError)
+        ]
+        confirmed = next(
+            (error for error in worker_errors if not error._interrupted), None
+        )
+        if confirmed is not None:
+            return _LoadOutcome(error=confirmed)
+
+        interrupted = next(
+            (error for error in worker_errors if error._interrupted), None
+        )
+        if interrupted is not None:
+            return _LoadOutcome(error=interrupted, interrupted=True)
+
+        if not has_non_stop and any(
+            isinstance(result, ModelResponseMessage) for result in results
+        ):
+            return _LoadOutcome()
+
+        # A worker stop or transport exception does not prove that the runtime
+        # rejected the model. Keep the outcome uncertain for diagnostics.
+        return _LoadOutcome(interrupted=True)
 
     async def dispatch_update_to_worker(
         self, worker: Worker, model_update: ModelUpdateMessage
@@ -240,10 +675,68 @@ class Dispatcher:
         # unique result
         worker_update = model_update.copy()
         worker_update.id = generate_uuid()
+        # Worker response IDs are per-worker so normal replies cannot collide.
+        # Retain the broadcast ID separately for a deferred load settlement,
+        # which is emitted after the normal response has already completed.
+        worker_update.settlement_id = model_update.settlement_id or model_update.id
+        pending = self._pending_load_settlements.get(worker_update.settlement_id)
+        if (
+            model_update.update_type == ModelUpdateType.Load
+            and pending is not None
+            and worker.pid is not None
+        ):
+            pending.response_ids.add(worker_update.id)
+            self._load_responses[worker_update.id] = (
+                worker_update.settlement_id,
+                worker.pid,
+            )
         worker.send_update(worker_update)
         return await self._async_responses.schedule_and_wait(worker_update, worker)
 
-    async def stop(self):
-        self._executor.shutdown()
+    async def stop(self, timeout: float = 5):
+        self._active = False
+        self._ready_workers.clear()
+        self._reset_round_robin()
+        failures: list[BaseException] = []
+        if self._transport is not None:
+            try:
+                await self._transport.close()
+            except (Exception, asyncio.CancelledError) as error:
+                failures.append(error)
         if self._process_responses_task is not None:
-            await cancel_task(self._process_responses_task)
+            try:
+                if not self._process_responses_task.done():
+                    # Wake a blocked reader in every case. Only outstanding
+                    # load observations require draining queued responses;
+                    # otherwise retain immediate reader cancellation.
+                    self._responses.put(END_OF_QUEUE)
+                    if self._pending_load_settlements:
+                        await asyncio.wait_for(
+                            asyncio.shield(self._process_responses_task), timeout
+                        )
+            except (Exception, asyncio.CancelledError) as error:
+                failures.append(error)
+            finally:
+                try:
+                    await cancel_task(self._process_responses_task)
+                except (Exception, asyncio.CancelledError) as error:
+                    failures.append(error)
+        # A killed writer can leave a broken queue. A drain deadline cancels
+        # the coroutine, but not its native Queue.get(); retain the bounded
+        # thread join and report incomplete cleanup rather than blocking here.
+        self._executor.shutdown(wait=False)
+        for thread in self._executor._threads:
+            await asyncio.to_thread(thread.join, timeout)
+            if thread.is_alive():
+                failures.append(
+                    RuntimeError(
+                        "Response reader did not exit; "
+                        "dispatcher resources remain owned"
+                    )
+                )
+        # Reception has drained or been stopped after a cleanup failure.
+        # Preserve confirmed results consumed during the drain and mark only
+        # unanswered obligations interrupted.
+        self.invalidate_load_settlements()
+        if failures:
+            raise failures[0]

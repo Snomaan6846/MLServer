@@ -1,6 +1,8 @@
 import asyncio
+import os
 import random
 import string
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -111,9 +113,44 @@ class ErrorModel(MLModel):
 
     async def load(self) -> bool:
         if self._settings.parameters:
+            barrier = (self._settings.parameters.extra or {}).get(
+                "runtime_load_barrier"
+            )
+            if barrier:
+                path = Path(barrier)
+                (path / f"runtime-entered-{os.getpid()}").touch()
+                while not (path / f"runtime-release-{os.getpid()}").exists():
+                    await asyncio.sleep(0.01)
+
+            if getattr(self._settings.parameters, "load_cancelled", False):
+                raise asyncio.CancelledError()
+
             load_error = getattr(self._settings.parameters, "load_error", False)
             if load_error:
                 raise MLServerError(self.error_message)
+
+            if getattr(self._settings.parameters, "load_timeout", False):
+                raise TimeoutError("runtime artifact read timed out")
+
+            load_returns_false = getattr(
+                self._settings.parameters, "load_returns_false", False
+            )
+            if load_returns_false:
+                return False
+
+        return True
+
+    async def unload(self) -> bool:
+        if self._settings.parameters:
+            unload_error = getattr(self._settings.parameters, "unload_error", False)
+            if unload_error:
+                raise MLServerError(self.error_message)
+
+            unload_returns_false = getattr(
+                self._settings.parameters, "unload_returns_false", False
+            )
+            if unload_returns_false:
+                return False
 
         return True
 

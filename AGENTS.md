@@ -3,10 +3,10 @@
 V2 Inference Protocol (KFServing) server for multi-model ML serving over
 REST (FastAPI) and gRPC. ODH midstream fork of `SeldonIO/MLServer` with
 Konflux builds, runtime security hardening, and release automation.
-Poetry-only monorepo: core `mlserver` + 10 runtime packages under `runtimes/`.
+Poetry-only monorepo: core `mlserver` + 4 runtime packages under `runtimes/`.
 
-- **Python:** 3.10–3.12 (all branches)
-- **Package manager:** Poetry 2.1.1 (always use Poetry, never pip install directly).
+- **Python:** 3.11–3.12 (all branches)
+- **Package manager:** Poetry 2.5.1 (always use Poetry, never pip install directly).
   Poetry upgrades must be explicit, standalone changes, never incidental to
   other work.
 
@@ -21,8 +21,8 @@ Poetry-only monorepo: core `mlserver` + 10 runtime packages under `runtimes/`.
   | `mlserver/types/dataplane.py`, `model_repository.py` | `openapi/*.yaml` |
 
 - **`runtimes/*/tox.ini` are based on `tox.runtime.ini`.** Most are exact
-  copies; a few (e.g. alibi-detect) add runtime-specific env vars. For shared
-  test config, edit the root template only.
+  copies; some add runtime-specific env vars. For shared test config, edit the
+  root template only.
 - **Do not modify without explicit request:** `.tekton/`, `.github/workflows/`,
   `OWNERS`, release/sync automation. These control the supply chain — unauthorized
   edits risk pipeline injection, secrets exposure, privilege escalation, or release
@@ -41,7 +41,7 @@ Poetry-only monorepo: core `mlserver` + 10 runtime packages under `runtimes/`.
   `# type: ignore` to suppress errors — fix them or update stubs.
 - **Type annotations** expected on new public functions and methods.
 - **Tests:** `async def test_*` with `asyncio_mode = auto`; parallel via `-n auto`.
-  CI matrix: Python 3.10/3.11/3.12; all-runtimes suite runs on push only (not PR).
+  CI matrix: Python 3.11/3.12; all-runtimes suite runs on push only (not PR).
 - **CUDA tests** use `@pytest.mark.cuda` and auto-skip on CPU-only systems.
   Run with `make test-cuda` or `tox -c ./runtimes/onnx -e cuda`. CUDA tests
   run serially (no `-n auto`) to avoid GPU OOM.
@@ -69,10 +69,12 @@ poetry run tox -c ./runtimes/<name>  # Single runtime tests
    trusted-runtimes allowlist rejects them. Two-tier security model:
    - **PRODUCTION** (`/etc/mlserver/trusted-runtimes.json` present): only
      runtimes in `ALLOWED_MODEL_IMPLEMENTATIONS` (`mlserver/settings.py`) load;
-     custom envs and wildcard CORS blocked.
+     custom envs blocked.
    - **DEVELOPMENT** (no artifact file): any runtime loads freely.
+   - **CORS**: wildcard origins are always blocked and
+     `allow_origin_regex` is not supported.
 
-2. **Serial test suites: kafka, parallel, grpc, env, cli.** Run after the
+2. **Serial test suites: parallel, grpc, env, cli.** Run after the
    parallel bulk to avoid port conflicts. Do not introduce shared-port
    usage or global state mutations in these.
 
@@ -108,7 +110,7 @@ poetry run tox -c ./runtimes/<name>  # Single runtime tests
    Log the configuration at DEBUG level. Most runtimes configure the
    framework there directly; when log settings must be passed at object
    construction, store a mapped value on `self` and apply it in `load()`
-   (e.g. catboost, onnx, mllib).
+   (e.g. onnx).
 
 10. **Requirements generation**: The workflow matrix is derived dynamically from
     `hack/requirements-config.json` (no hardcoded variant list). The `"platforms"`
