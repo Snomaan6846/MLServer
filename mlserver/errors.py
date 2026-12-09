@@ -37,8 +37,17 @@ class ModelNotReady(MLServerError):
 class ModelLoadError(MLServerError):
     """Raised when model loading or validation fails (e.g. invalid artifact)."""
 
+    cleanup_error: BaseException | None = None
+
     def __init__(self, msg: str):
         super().__init__(msg, status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+
+class ModelUnloadError(MLServerError):
+    """Raised when model unloading fails."""
+
+    def __init__(self, msg: str):
+        super().__init__(msg, status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class ModelValidationError(MLServerError):

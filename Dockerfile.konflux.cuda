@@ -1,4 +1,4 @@
-ARG BASE_IMAGE="quay.io/aipcc/base-images/cuda-12.9-el9.8:3.6@sha256:6b826210c88e7e4fe979fb351c36803bdb0bff982dff5a21992e3887b9258e64"
+ARG BASE_IMAGE="quay.io/aipcc/base-images/cuda12.9-torch2.15-el9.8@sha256:e0b4a95dfd18f8b016da6ce884afe6984266005635f1253774c68159039f79d3"
 # Space-separated list of runtime import paths
 ARG TRUSTED_RUNTIMES="mlserver_onnx.OnnxModel"
 
@@ -31,8 +31,8 @@ COPY requirements/requirements-cuda.txt requirements/requirements-cuda.txt
 RUN pip install --no-deps --require-hashes -r requirements/requirements-cuda.txt && \
     rm -rf /root/.cache/pip
 
-COPY ./licenses/license.txt .
-COPY ./licenses/license.txt /licenses/
+COPY ./licenses/cuda/license.txt .
+COPY ./licenses/cuda/license.txt /licenses/
 
 # Generate trusted-runtimes.json with only installed runtimes
 RUN env TRUSTED_RUNTIMES="$TRUSTED_RUNTIMES" python3 <<'EOF'

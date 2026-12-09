@@ -40,18 +40,6 @@ def _restore_mlserver_level():
             "[foo]",
             False,
         ),
-        (
-            "",
-            "v1.0",
-            "",
-            True,
-        ),
-        (
-            "",
-            "",
-            "",
-            True,
-        ),
     ],
 )
 def test_model_logging_formatter_unstructured(
@@ -103,13 +91,6 @@ def test_model_logging_formatter_unstructured(
             ', "model_name": "foo"',
             False,
         ),
-        (
-            "",
-            "v1.0",
-            "",
-            True,
-        ),
-        ("", "", "", True),
     ],
 )
 def test_model_logging_formatter_structured(
@@ -130,10 +111,11 @@ def test_model_logging_formatter_structured(
 
     logger.info("Before model context")
     with model_context(model_settings):
-        logger.info("Inside model context")
+        logger.info("worker_execution %s", '{"event": "returned"}')
     logger.info("After model context")
 
-    _ = [json.loads(lr) for lr in caplog.text.strip().split("\n")]
+    entries = [json.loads(line) for line in caplog.text.splitlines()]
+    assert entries[1]["message"] == 'worker_execution {"event": "returned"}'
     log_records = caplog.get_records("call")
     assert len(log_records) == 3
 
@@ -145,6 +127,17 @@ def test_model_logging_formatter_structured(
         assert expected_model_fmt != log_records[0].model
         assert expected_model_fmt == log_records[1].model
         assert expected_model_fmt != log_records[2].model
+
+
+@pytest.mark.parametrize(
+    "formatter, expected",
+    [
+        (ModelLoggerFormatter._format_unstructured_model_details, ""),
+        (ModelLoggerFormatter._format_structured_model_details, ""),
+    ],
+)
+def test_model_logging_formatter_omits_missing_model_details(formatter, expected):
+    assert formatter("", "") == expected
 
 
 def test_get_log_level_returns_info_by_default(settings: Settings):

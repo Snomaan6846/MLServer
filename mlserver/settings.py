@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import (
     Any,
     ClassVar,
+    Literal,
     no_type_check,
     TYPE_CHECKING,
 )
@@ -22,6 +23,7 @@ from pydantic import (
     Field,
     AliasChoices,
     field_validator,
+    ValidationError,
 )
 from pydantic import model_validator
 from pydantic._internal._validators import import_string
@@ -36,6 +38,8 @@ ENV_PREFIX_SETTINGS = "MLSERVER_"
 ENV_PREFIX_MODEL_SETTINGS = "MLSERVER_MODEL_"
 
 DEFAULT_PARALLEL_WORKERS = 1
+DEFAULT_MODEL_OPERATION_TIMEOUT = 60
+DEFAULT_WORKER_START_TIMEOUT = 300
 
 DEFAULT_ENVIRONMENTS_DIR = os.path.join(os.getcwd(), ".envs")
 DEFAULT_METRICS_DIR = os.path.join(os.getcwd(), ".metrics")
@@ -43,9 +47,8 @@ TRUSTED_RUNTIMES_ARTIFACT_PATH = "/etc/mlserver/trusted-runtimes.json"
 # Canonical runtime import-path regex used by runtime and CLI validation.
 # Require explicit dotted paths (`module.ClassName`) and disallow leading
 # underscores on each segment to keep runtime declarations explicit.
-# Hyphens are allowed in module segments (filesystem directories like
-# "alibi-explain" and "alibi-detect" surface as hyphens in __module__)
-# but NOT in the final class-name segment (valid Python identifier).
+# Hyphens are allowed in module segments but NOT in the final class-name
+# segment (which must be a valid Python identifier).
 RUNTIME_IMPORT_PATH_PATTERN = re.compile(
     r"^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9_-]*)*\.[A-Za-z][A-Za-z0-9_]*$"
 )
@@ -61,37 +64,28 @@ def is_valid_runtime_import_path(value: object) -> bool:
 
 
 ALLOWED_MODEL_IMPLEMENTATIONS = {
-    "mlserver_alibi_detect.AlibiDetectRuntime",
-    "mlserver_alibi_explain.AlibiExplainRuntime",
-    "mlserver_catboost.CatboostModel",
-    "mlserver_huggingface.HuggingFaceRuntime",
     "mlserver_sklearn.SKLearnModel",
     "mlserver_xgboost.XGBoostModel",
     "mlserver_lightgbm.LightGBMModel",
-    "mlserver_mlflow.MLflowRuntime",
-    "mlserver_mllib.MLlibModel",
     "mlserver_onnx.OnnxModel",
 }
 
 
 _BUILTIN_RUNTIME_IMPORT_PATH_ALIASES = {
-    "mlserver_alibi_detect.runtime.AlibiDetectRuntime": (
-        "mlserver_alibi_detect.AlibiDetectRuntime"
-    ),
-    "mlserver_alibi_explain.runtime.AlibiExplainRuntime": (
-        "mlserver_alibi_explain.AlibiExplainRuntime"
-    ),
-    "mlserver_catboost.catboost.CatboostModel": "mlserver_catboost.CatboostModel",
-    "mlserver_huggingface.runtime.HuggingFaceRuntime": (
-        "mlserver_huggingface.HuggingFaceRuntime"
-    ),
     "mlserver_sklearn.sklearn.SKLearnModel": "mlserver_sklearn.SKLearnModel",
     "mlserver_xgboost.xgboost.XGBoostModel": "mlserver_xgboost.XGBoostModel",
     "mlserver_lightgbm.lightgbm.LightGBMModel": "mlserver_lightgbm.LightGBMModel",
-    "mlserver_mlflow.runtime.MLflowRuntime": "mlserver_mlflow.MLflowRuntime",
-    "mlserver_mllib.mllib.MLlibModel": "mlserver_mllib.MLlibModel",
     "mlserver_onnx.onnx.OnnxModel": "mlserver_onnx.OnnxModel",
 }
+
+
+def _is_missing_or_empty_field_error(exc: ValidationError, field: str) -> bool:
+    """Return whether a field error represents a missing or empty value."""
+    return any(
+        error.get("loc") == (field,)
+        and (error.get("type") == "missing" or error.get("input") == "")
+        for error in exc.errors()
+    )
 
 
 def canonicalize_runtime_import_path(import_path: str) -> str:
@@ -311,14 +305,7 @@ class CORSSettings(BaseSettings):
     """
     A list of origins that should be permitted to make
     cross-origin requests. E.g. ['https://example.org', 'https://www.example.org'].
-    You can use ['*'] to allow any origin
-    """
-
-    allow_origin_regex: str | None = None
-    """
-    A regex string to match against origins that
-    should be permitted to make cross-origin requests.
-    e.g. 'https:\\/\\/.*\\.example\\.org'
+    Specify explicit origins; the wildcard ['*'] is not allowed.
     """
 
     allow_credentials: bool | None = False
@@ -365,8 +352,25 @@ class Settings(BaseSettings):
     """When parallel inference is enabled, number of workers to run inference
     across."""
 
+    parallel_inference_transport: Literal["queue", "zmq"] = "queue"
+    """Inference IPC transport; ZeroMQ is provided by the PyZMQ dependency.
+
+    Model-control messages retain multiprocessing queues in either mode.
+    """
+
     parallel_workers_timeout: int = 5
     """Grace timeout to wait until the workers shut down when stopping MLServer."""
+
+    model_operation_timeout: float = Field(
+        default=DEFAULT_MODEL_OPERATION_TIMEOUT, gt=0
+    )
+    """Maximum time in seconds for an accepted model lifecycle operation.
+
+    The timeout starts after the operation's top-level lock is acquired.
+    """
+
+    worker_start_timeout: float = Field(default=DEFAULT_WORKER_START_TIMEOUT, gt=0)
+    """Maximum time in seconds to initialize a worker and replay model state."""
 
     environments_dir: str = DEFAULT_ENVIRONMENTS_DIR
     """
@@ -389,7 +393,16 @@ class Settings(BaseSettings):
     """Extra parameters for model repository."""
 
     load_models_at_startup: bool = True
-    """Flag to load all available models automatically at startup."""
+    """
+    Flag to load all available models from the model repository automatically
+    at startup. Only the `mlserver start` command reads this flag.
+    `MLServer.start()` loads just the models passed to it, whatever this is set
+    to.
+
+    If False, `mlserver start` starts the server with an empty model registry,
+    and models can be loaded later through the model repository API. While the
+    registry is empty, readiness follows `empty_registry_readiness`.
+    """
 
     empty_registry_readiness: bool = True
     """
@@ -397,19 +410,39 @@ class Settings(BaseSettings):
     If True (default), the server reports ready when the model registry is empty.
     If False, the server reports not ready when the model registry is empty.
 
-    Note: This flag only applies AFTER server startup completes. During startup,
-    an empty registry always reports not ready to prevent race conditions.
+    Set this to False to require that models are present, e.g. when they are
+    expected to be loaded at startup. While the registry is empty, orchestrators
+    that use the readiness check (e.g. a Kubernetes Service) stop routing traffic
+    to the server, so models cannot be loaded into it through that route. Keep
+    this True to load models dynamically into an empty server.
+
+    Note: This flag applies in both strict and lenient readiness modes, but only
+    AFTER server startup completes. During startup, the server always reports not
+    ready.
     """
 
     strict_readiness: bool = True
     """
-    Flag to control readiness check behavior for loaded models.
-    If True (default), ALL models must be ready for health check to pass.
-    If False, AT LEAST ONE model must be ready for health check to pass.
+    Flag to control how model state affects the server readiness check.
+    If True (default), the server is ready only if every model in the registry is
+    ready, as the V2 inference protocol requires.
+    If False, model state is ignored for readiness.
 
-    Note: During server startup, readiness is always strict (all models must be ready)
-    regardless of this setting. This prevents race conditions during startup failures.
-    After startup completes, this setting takes effect.
+    Set this to False when models are loaded dynamically after startup.
+    A new model or model version is not ready while it loads, so with True the
+    server is not ready during the load. With False a nonempty server stays
+    ready, allowing traffic to already loaded models and future model lifecycle
+    operations when the deployment routes to it. This
+    deliberately departs from the V2 protocol. Check individual models through
+    the model ready endpoint.
+
+    Readiness only gates routing to the server. It does not change which version
+    a request without a version resolves to: that is always the default (latest)
+    registered version, even while it is still loading.
+
+    An empty registry follows `empty_registry_readiness` in both modes.
+
+    Note: In both modes the server reports not ready until startup completes.
     """
 
     # Server metadata
@@ -429,6 +462,48 @@ class Settings(BaseSettings):
     http_port: int = 8080
     """Port where to listen for HTTP / REST connections."""
 
+    rest_worker_json: bool = False
+    """Parse and encode unary REST inference JSON in parallel model workers.
+
+    Nonparallel models, adaptive batching and other media types retain local
+    request preparation. Generate and streaming routes are unchanged.
+    """
+
+    rest_binary_tensor: bool = False
+    """Accept and serve the KServe v2 binary tensor data extension over REST.
+
+    When enabled, unary REST inference requests carrying the
+    Inference-Header-Content-Length header are parsed as a JSON header
+    followed by raw binary tensor data. Standard JSON requests are
+    unaffected. Generate and streaming routes are unchanged.
+    """
+
+    rest_worker_binary: bool = False
+    """Process KServe v2 binary tensor REST requests in parallel model workers.
+
+    Requires ``rest_binary_tensor``. Unary binary tensor requests are
+    forwarded to workers as raw frames, where the binary header is
+    parsed, inference runs and the negotiated response (binary or JSON)
+    is encoded — mirroring ``rest_worker_json`` for binary traffic.
+    Nonparallel models and adaptive batching retain local frontend
+    parsing. Standard JSON requests follow ``rest_worker_json``.
+    """
+
+    @model_validator(mode="after")
+    def validate_worker_binary_needs_binary_tensor(self) -> Self:
+        """
+        Fail fast on ``rest_worker_binary`` without ``rest_binary_tensor``.
+
+        Without the binary tensor extension enabled there are no binary
+        frames to process in workers, so the flag would silently do
+        nothing. Reject the misconfiguration instead of ignoring it.
+        """
+        if self.rest_worker_binary and not self.rest_binary_tensor:
+            raise ValueError(
+                "rest_worker_binary requires rest_binary_tensor to be enabled"
+            )
+        return self
+
     root_path: str = ""
     """Set the ASGI root_path for applications submounted below a given URL path."""
 
@@ -437,6 +512,13 @@ class Settings(BaseSettings):
 
     grpc_max_message_length: int | None = None
     """Maximum length (i.e. size) of gRPC payloads."""
+
+    grpc_raw_input_buffers: bool = False
+    """Preserve raw FP32 buffers for unary gRPC and NumPy-compatible runtimes.
+
+    Enable only for runtimes whose input codecs accept NumPy-backed data.
+    Streaming and unsupported input representations retain normal conversion.
+    """
 
     # CORS settings
     cors_settings: CORSSettings | None = None
@@ -510,12 +592,6 @@ class Settings(BaseSettings):
     logging_settings: str | dict | None = None
     """Path to logging config file or dictionary configuration."""
 
-    # Kafka Server settings
-    kafka_enabled: bool = False
-    kafka_servers: str = "localhost:9092"
-    kafka_topic_input: str = "mlserver-input"
-    kafka_topic_output: str = "mlserver-output"
-
     # OpenTelemetry Tracing settings
     tracing_server: str | None = None
     """Server name used to export OpenTelemetry tracing to collector service."""
@@ -525,37 +601,21 @@ class Settings(BaseSettings):
     _custom_metrics_server_settings: dict | None = None
     _custom_grpc_server_settings: dict | None = None
 
-    cache_enabled: bool = False
-    """Enable caching for the model predictions."""
-
-    cache_size: int = 100
-    """Cache size to be used if caching is enabled."""
-
     gzip_enabled: bool = True
     """Enable GZipMiddleware."""
 
     @model_validator(mode="after")
-    def validate_no_wildcard_cors_in_production_mode(self) -> Self:
+    def validate_no_wildcard_cors(self) -> Self:
         """
-        Prevent wildcard CORS configurations in PRODUCTION mode.
+        Prevent wildcard CORS origins.
 
-        Wildcard CORS origins allow any website to make cross-origin requests,
-        which is inappropriate for production deployments.
+        The '*' origin lets browser scripts from any origin read permitted
+        responses, which is inappropriate for a production-ready server.
         """
-        allowed = _load_image_baked_allowed_model_implementations(
-            _get_trusted_runtimes_artifact_path()
-        )
-
-        # Only enforce in PRODUCTION mode (when allowlist file exists)
-        if allowed is not None and self.cors_settings is not None:
+        if self.cors_settings is not None:
             if "*" in (self.cors_settings.allow_origins or []):
                 raise ValueError(
-                    "Wildcard CORS origins ['*'] not allowed in PRODUCTION mode. "
-                    "Specify explicit allowed origins or disable CORS settings."
-                )
-            if self.cors_settings.allow_origin_regex is not None:
-                raise ValueError(
-                    "CORS origin regex patterns not allowed in PRODUCTION mode. "
+                    "Wildcard CORS origins ['*'] not allowed. "
                     "Specify explicit allowed origins or disable CORS settings."
                 )
 
@@ -585,6 +645,13 @@ class ModelParameters(BaseSettings):
 
     version: str | None = None
     """Version of the model."""
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _coerce_empty_version(cls, v: str | None) -> str | None:
+        if v == "":
+            return None
+        return v
 
     environment_path: str | None = None
     """Path to a directory that contains the python environment to be used
@@ -673,14 +740,30 @@ class ModelSettings(BaseSettings):
 
     @classmethod
     def parse_file(cls, path: str) -> Self:  # type: ignore
+        path = os.path.abspath(path)
         with open(path, "r") as f:
             obj = json.load(f)
-            obj["_source"] = path
+            if isinstance(obj, dict):
+                obj["_source"] = path
+
+        try:
             return cls.model_validate(obj)
+        except ValidationError as exc:
+            # Repository settings may omit the name and derive it from the
+            # containing directory. Retry only for that file-backed case;
+            # environment-only settings must still provide a name.
+            if isinstance(obj, dict) and _is_missing_or_empty_field_error(exc, "name"):
+                model_directory = os.path.dirname(path)
+                obj["name"] = os.path.basename(model_directory)
+                return cls.model_validate(obj)
+            raise
 
     @classmethod
     def model_validate(cls, obj: Any) -> Self:  # type: ignore
-        source = obj.pop("_source", None)
+        source = None
+        if isinstance(obj, dict):
+            obj = obj.copy()
+            source = obj.pop("_source", None)
         model_settings = super().model_validate(obj)
         if source:
             model_settings._source = source
@@ -761,8 +844,15 @@ class ModelSettings(BaseSettings):
             return params.version
         return None
 
-    name: str = ""
+    name: str
     """Name of the model."""
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Model name must not be blank or whitespace-only")
+        return value
 
     # Model metadata
     platform: str = ""
@@ -783,14 +873,11 @@ class ModelSettings(BaseSettings):
         None,
         deprecated=True,
         description=(
-            "Use the `parallel_workers` field the server wide settings instead."
+            "Setting a worker count per model is deprecated. You can still set this "
+            "field to 0 or less to opt this model out of parallel inference and run "
+            "it in the main server process. Positive values and omission use the "
+            "server-level `parallel_workers` setting."
         ),
-    )
-
-    warm_workers: bool = Field(
-        False,
-        deprecated=True,
-        description="Inference workers will now always be `warmed up` at start time.",
     )
 
     # Adaptive Batching settings (disabled by default)
@@ -809,8 +896,3 @@ class ModelSettings(BaseSettings):
     # However, it's also possible to override them manually.
     parameters: ModelParameters | None = None
     """Extra parameters for each instance of this model."""
-
-    cache_enabled: bool = False
-    """Enable caching for a specific model. This parameter can be used to disable
-    cache for a specific model, if the server level caching is enabled. If the
-    server level caching is disabled, this parameter value will have no effect."""

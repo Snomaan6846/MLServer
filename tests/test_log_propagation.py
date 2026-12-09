@@ -6,13 +6,15 @@ installed, so the suite works in core-only CI as well as full-runtimes CI.
 
 Tests cover:
   - Base class hook contract (no-op, called in __init__, polymorphic dispatch)
-  - Level-mapping dicts (XGBoost, ONNX, CatBoost, MLlib)
-  - _configure_framework_logger() side-effects for each runtime
-  - Deferred application in load() where required (CatBoost, ONNX, MLlib)
+  - Level-mapping dicts (XGBoost, ONNX)
+  - _configure_framework_logger() side-effects for each runtime (sklearn,
+    LightGBM, XGBoost, ONNX)
+  - Deferred application in load() where required (ONNX)
   - Level captured once as ``self._mlserver_log_level`` on ``MLModel.__init__``
 """
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -241,7 +243,7 @@ class TestOnnxLogSeverityMapping:
     reason="mlserver-onnx not installed",
 )
 class TestOnnxBuildSessionOptions:
-    """Tests for _build_session_options auto-set and user-override semantics."""
+    """Tests for explicit per-model severity and user-override semantics."""
 
     def test_returns_session_options_when_settings_none(self):
         from mlserver_onnx.settings import OnnxSettings
@@ -251,41 +253,54 @@ class TestOnnxBuildSessionOptions:
         settings = OnnxSettings(session_options=None)
         result = _build_session_options(settings)
         assert isinstance(result, ort.SessionOptions)
+        assert result.log_severity_level == ort.SessionOptions().log_severity_level
 
     def test_auto_sets_log_severity_from_mlserver_level(self):
+        from mlserver_onnx.onnx import OnnxModel
         from mlserver_onnx.settings import OnnxSettings
         from mlserver_onnx.utils import _build_session_options
 
         _set_mlserver_level(logging.DEBUG)
         settings = OnnxSettings(session_options=None)
-        result = _build_session_options(settings)
+        result = _build_session_options(
+            settings, log_severity=OnnxModel(_make_settings())._ort_log_severity
+        )
         assert result.log_severity_level == 0  # DEBUG → 0
 
     def test_auto_sets_warning_severity(self):
+        from mlserver_onnx.onnx import OnnxModel
         from mlserver_onnx.settings import OnnxSettings
         from mlserver_onnx.utils import _build_session_options
 
         _set_mlserver_level(logging.WARNING)
         settings = OnnxSettings(session_options=None)
-        result = _build_session_options(settings)
+        result = _build_session_options(
+            settings, log_severity=OnnxModel(_make_settings())._ort_log_severity
+        )
         assert result.log_severity_level == 2  # WARNING → 2
 
     def test_respects_user_supplied_log_severity(self):
+        from mlserver_onnx.onnx import OnnxModel
         from mlserver_onnx.settings import OnnxSettings
         from mlserver_onnx.utils import _build_session_options
 
         _set_mlserver_level(logging.DEBUG)
         settings = OnnxSettings(session_options={"log_severity_level": 4})
-        result = _build_session_options(settings)
+        result = _build_session_options(
+            settings, log_severity=OnnxModel(_make_settings())._ort_log_severity
+        )
         assert result.log_severity_level == 4  # user override wins
 
     def test_auto_sets_when_other_session_options_present(self):
+        from mlserver_onnx.onnx import OnnxModel
         from mlserver_onnx.settings import OnnxSettings
         from mlserver_onnx.utils import _build_session_options
 
         _set_mlserver_level(logging.ERROR)
         settings = OnnxSettings(session_options={"inter_op_num_threads": 2})
-        result = _build_session_options(settings)
+        result = _build_session_options(
+            settings, log_severity=OnnxModel(_make_settings())._ort_log_severity
+        )
         assert result.log_severity_level == 3  # ERROR → 3
         assert result.inter_op_num_threads == 2
 
@@ -338,6 +353,51 @@ class TestOnnxConfigureFrameworkLogger:
             OnnxModel(settings)
             assert not mock_ort.set_default_logger_severity.called
 
+    @pytest.mark.parametrize("override", [None, 4])
+    async def test_load_uses_each_models_captured_severity(self, mocker, override):
+        from mlserver.settings import ModelParameters
+        from mlserver_onnx.onnx import OnnxModel
+
+        mocker.patch(
+            "mlserver_onnx.onnx.get_model_uri", AsyncMock(return_value="model.onnx")
+        )
+        mocker.patch("mlserver_onnx.onnx.onnx.load")
+        mocker.patch(
+            "mlserver_onnx.onnx._extract_metadata",
+            return_value={"inputs": [], "outputs": []},
+        )
+        session = MagicMock()
+        session.get_providers.return_value = ["CPUExecutionProvider"]
+        session.get_provider_options.return_value = {"CPUExecutionProvider": {}}
+        session.get_inputs.return_value = [SimpleNamespace(name="input")]
+        session.get_outputs.return_value = [SimpleNamespace(name="output")]
+        constructor = mocker.patch(
+            "mlserver_onnx.onnx.ort.InferenceSession", return_value=session
+        )
+        extra = (
+            {"session_options": {"log_severity_level": override}}
+            if override is not None
+            else {}
+        )
+        _set_mlserver_level(logging.DEBUG)
+        first = OnnxModel(
+            _make_settings("first", parameters=ModelParameters(extra=extra))
+        )
+        _set_mlserver_level(logging.ERROR)
+        second = OnnxModel(
+            _make_settings("second", parameters=ModelParameters(extra=extra))
+        )
+        # Changing the logger after construction must not change either model's
+        # session severity when loading is deferred until later.
+        _set_mlserver_level(logging.WARNING)
+        assert await first.load()
+        assert await second.load()
+        severities = [
+            call.kwargs["sess_options"].log_severity_level
+            for call in constructor.call_args_list
+        ]
+        assert severities == ([override, override] if override is not None else [0, 3])
+
 
 @pytest.mark.skipif(
     not _can_import("mlserver_onnx"),
@@ -352,6 +412,10 @@ class TestOnnxProviderFallbackLogging:
             input_names = ["input_0"]
         mock_session = MagicMock()
         mock_session.get_providers.return_value = active_providers
+        provider_options = {provider: {} for provider in active_providers}
+        if "CUDAExecutionProvider" in provider_options:
+            provider_options["CUDAExecutionProvider"]["enable_cuda_graph"] = "0"
+        mock_session.get_provider_options.return_value = provider_options
         mock_inputs = []
         for name in input_names:
             inp = MagicMock()
@@ -478,87 +542,6 @@ class TestOnnxProviderFallbackLogging:
 
 
 # ---------------------------------------------------------------------------
-# CatBoost log-level mapping
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_catboost"),
-    reason="mlserver-catboost not installed",
-)
-class TestCatBoostLogLevelMapping:
-    @pytest.fixture(autouse=True)
-    def _mapping(self):
-        from mlserver_catboost.catboost import _CB_LOG_LEVEL
-
-        self.mapping = _CB_LOG_LEVEL
-
-    @pytest.mark.parametrize(
-        "level,expected",
-        [
-            (logging.DEBUG, "Debug"),
-            (logging.INFO, "Info"),
-            (logging.WARNING, "Verbose"),
-            (logging.ERROR, "Silent"),
-            (logging.CRITICAL, "Silent"),
-        ],
-    )
-    def test_mapping_values(self, level: int, expected: str):
-        assert self.mapping[level] == expected
-
-    def test_verbosity_decreases_as_level_rises(self):
-        scale = ["Silent", "Verbose", "Info", "Debug"]
-        info_idx = scale.index(self.mapping[logging.INFO])
-        warn_idx = scale.index(self.mapping[logging.WARNING])
-        assert info_idx > warn_idx
-
-    def test_configure_stores_correct_level_at_warning(self):
-        from mlserver_catboost.catboost import CatboostModel
-
-        _set_mlserver_level(logging.WARNING)
-        model = CatboostModel(settings=_make_settings())
-        assert model._catboost_log_level == "Verbose"
-
-    def test_configure_stores_correct_level_at_debug(self):
-        from mlserver_catboost.catboost import CatboostModel
-
-        _set_mlserver_level(logging.DEBUG)
-        model = CatboostModel(settings=_make_settings())
-        assert model._catboost_log_level == "Debug"
-
-    @pytest.mark.parametrize("unmapped_level", [25, 15, 5])
-    def test_configure_stores_info_for_unmapped_level(self, unmapped_level):
-        from mlserver_catboost.catboost import CatboostModel
-
-        _set_mlserver_level(unmapped_level)
-        model = CatboostModel(settings=_make_settings())
-        assert model._catboost_log_level == "Info"
-
-    @pytest.mark.asyncio
-    async def test_load_passes_stored_logging_level_to_classifier(self):
-        from mlserver_catboost.catboost import CatboostModel
-        from mlserver.settings import ModelParameters
-
-        _set_mlserver_level(logging.WARNING)
-        settings = _make_settings(
-            parameters=ModelParameters(uri="/fake/model.cbm"),
-        )
-        model = CatboostModel(settings)
-
-        with patch(
-            "mlserver_catboost.catboost.get_model_uri",
-            new_callable=AsyncMock,
-            return_value="/fake/model.cbm",
-        ), patch("mlserver_catboost.catboost.CatBoostClassifier") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            await model.load()
-
-        mock_cls.assert_called_once_with(logging_level="Verbose")
-        mock_instance.load_model.assert_called_once_with("/fake/model.cbm")
-
-
-# ---------------------------------------------------------------------------
 # sklearn
 # ---------------------------------------------------------------------------
 
@@ -581,195 +564,3 @@ class TestSklearnConfigureFrameworkLogger:
         SKLearnModel(settings=_make_settings())
         assert logging.getLogger("sklearn").level == logging.WARNING
         assert logging.getLogger("joblib").level == logging.WARNING
-
-
-# ---------------------------------------------------------------------------
-# HuggingFace
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_huggingface"),
-    reason="mlserver-huggingface not installed",
-)
-class TestHuggingFaceConfigureFrameworkLogger:
-    def test_calls_transformers_and_hf_hub_set_verbosity(self):
-        from mlserver_huggingface.runtime import HuggingFaceRuntime
-
-        with patch(
-            "mlserver_huggingface.runtime.transformers"
-        ) as mock_transformers, patch(
-            "mlserver_huggingface.runtime.hf_hub_logging"
-        ) as mock_hf, patch(
-            "mlserver_huggingface.runtime.get_huggingface_settings"
-        ):
-            _set_mlserver_level(logging.WARNING)
-            HuggingFaceRuntime(settings=_make_settings())
-            mock_transformers.logging.set_verbosity.assert_called_once_with(
-                logging.WARNING
-            )
-            mock_hf.set_verbosity.assert_called_once_with(logging.WARNING)
-
-    def test_calls_hf_hub_at_error(self):
-        from mlserver_huggingface.runtime import HuggingFaceRuntime
-
-        with patch("mlserver_huggingface.runtime.transformers"), patch(
-            "mlserver_huggingface.runtime.hf_hub_logging"
-        ) as mock_hf, patch("mlserver_huggingface.runtime.get_huggingface_settings"):
-            _set_mlserver_level(logging.ERROR)
-            HuggingFaceRuntime(settings=_make_settings())
-            mock_hf.set_verbosity.assert_called_once_with(logging.ERROR)
-
-
-# ---------------------------------------------------------------------------
-# MLflow
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_mlflow"),
-    reason="mlserver-mlflow not installed",
-)
-class TestMlflowConfigureFrameworkLogger:
-    @pytest.fixture(autouse=True)
-    def _reset_mlflow_logger(self):
-        yield
-        logging.getLogger("mlflow").setLevel(logging.NOTSET)
-
-    def test_sets_mlflow_logger_level(self):
-        from mlserver_mlflow.runtime import MLflowRuntime
-
-        _set_mlserver_level(logging.ERROR)
-        MLflowRuntime(settings=_make_settings())
-        assert logging.getLogger("mlflow").level == logging.ERROR
-
-
-# ---------------------------------------------------------------------------
-# alibi-detect
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_alibi_detect"),
-    reason="mlserver-alibi-detect not installed",
-)
-class TestAlibiDetectConfigureFrameworkLogger:
-    @pytest.fixture(autouse=True)
-    def _reset_alibi_detect_logger(self):
-        yield
-        logging.getLogger("alibi_detect").setLevel(logging.NOTSET)
-
-    def test_sets_alibi_detect_logger_level(self):
-        from mlserver_alibi_detect.runtime import AlibiDetectRuntime
-
-        _set_mlserver_level(logging.INFO)
-        AlibiDetectRuntime(settings=_make_settings())
-        assert logging.getLogger("alibi_detect").level == logging.INFO
-
-
-# ---------------------------------------------------------------------------
-# alibi-explain
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_alibi_explain"),
-    reason="mlserver-alibi-explain not installed",
-)
-class TestAlibiExplainConfigureFrameworkLogger:
-    @pytest.fixture(autouse=True)
-    def _reset_alibi_logger(self):
-        yield
-        logging.getLogger("alibi").setLevel(logging.NOTSET)
-
-    def test_sets_alibi_logger_level(self):
-        from mlserver_alibi_explain.runtime import AlibiExplainRuntimeBase
-        from mlserver_alibi_explain.common import AlibiExplainSettings
-
-        _set_mlserver_level(logging.WARNING)
-        settings = _make_settings()
-        explainer_settings = AlibiExplainSettings()
-        AlibiExplainRuntimeBase(settings, explainer_settings)
-        assert logging.getLogger("alibi").level == logging.WARNING
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_alibi_explain"),
-    reason="mlserver-alibi-explain not installed",
-)
-class TestAlibiExplainBlackBoxLoad:
-    @pytest.fixture(autouse=True)
-    def _reset_alibi_logger(self):
-        yield
-        logging.getLogger("alibi").setLevel(logging.NOTSET)
-
-    @pytest.mark.asyncio
-    async def test_load_preserves_alibi_logger_level(self):
-        from mlserver.settings import ModelParameters
-        from mlserver_alibi_explain.explainers.black_box_runtime import (
-            AlibiExplainBlackBoxRuntime,
-        )
-
-        _set_mlserver_level(logging.ERROR)
-        settings = _make_settings(
-            parameters=ModelParameters(
-                extra={
-                    "infer_uri": "http://localhost:8080/v2/models/foo/infer",
-                    "explainer_type": "anchor_tabular",
-                    "init_parameters": {},
-                }
-            ),
-        )
-        mock_explainer_cls = MagicMock()
-        runtime = AlibiExplainBlackBoxRuntime(settings, mock_explainer_cls)
-        await runtime.load()
-
-        assert logging.getLogger("alibi").level == logging.ERROR
-        mock_explainer_cls.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# MLlib
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    not _can_import("mlserver_mllib"),
-    reason="mlserver-mllib not installed",
-)
-class TestMllibConfigureFrameworkLogger:
-    @pytest.fixture(autouse=True)
-    def _reset_py4j_logger(self):
-        yield
-        logging.getLogger("py4j").setLevel(logging.NOTSET)
-
-    def test_sets_py4j_logger_level(self):
-        from mlserver_mllib.mllib import MLlibModel
-
-        _set_mlserver_level(logging.WARNING)
-        MLlibModel(settings=_make_settings())
-        assert logging.getLogger("py4j").level == logging.WARNING
-
-    def test_stores_spark_log_level(self):
-        from mlserver_mllib.mllib import MLlibModel
-
-        _set_mlserver_level(logging.WARNING)
-        model = MLlibModel(settings=_make_settings())
-        assert model._spark_log_level == "WARN"
-
-    @pytest.mark.parametrize(
-        "python_level,expected_spark",
-        [
-            (logging.DEBUG, "DEBUG"),
-            (logging.INFO, "INFO"),
-            (logging.WARNING, "WARN"),
-            (logging.ERROR, "ERROR"),
-            (logging.CRITICAL, "ERROR"),
-        ],
-    )
-    def test_spark_level_mapping(self, python_level: int, expected_spark: str):
-        from mlserver_mllib.mllib import MLlibModel
-
-        _set_mlserver_level(python_level)
-        model = MLlibModel(settings=_make_settings())
-        assert model._spark_log_level == expected_spark
