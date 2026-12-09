@@ -348,9 +348,9 @@ class Settings(BaseSettings):
     precedence over the level set by ``debug``.
     """
 
-    parallel_workers: int = DEFAULT_PARALLEL_WORKERS
-    """When parallel inference is enabled, number of workers to run inference
-    across."""
+    parallel_workers: int = Field(default=DEFAULT_PARALLEL_WORKERS, ge=0)
+    """Number of inference workers per pool. The default is one. Zero runs
+    inference in the main server process. Negative values are invalid."""
 
     parallel_inference_transport: Literal["queue", "zmq"] = "queue"
     """Inference IPC transport; ZeroMQ is provided by the PyZMQ dependency.
@@ -662,7 +662,8 @@ class ModelParameters(BaseSettings):
     model."""
 
     inference_pool_gid: str | None = None
-    """Inference pool group id to be used to serve this model."""
+    """Group ID for this model's inference pool. For a custom environment,
+    the environment identity and group ID together determine the pool."""
 
     autogenerate_inference_pool_gid: bool = False
     """Flag to autogenerate the inference pool group id for this model."""

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from collections.abc import Sequence
 
+from ..errors import ModelValidationError
 from ..settings import ModelSettings
 from ..utils import to_absolute_path, create_task_independent
 from ..model import MLModel
@@ -52,8 +53,7 @@ def _append_gid_environment_hash(
 
 class InferencePoolRegistry:
     """
-    Keeps track of the different inference pools loaded in the server.
-    Each inference pool will generally be used to load a different environment.
+    Manage the server's default, named and custom-environment inference pools.
     """
 
     def __init__(
@@ -198,6 +198,19 @@ class InferencePoolRegistry:
             pool = await self._get_or_create_with_tarball(model)
         return pool
 
+    def _get_existing_pool(
+        self, key: str, *, custom_environment: bool
+    ) -> InferencePool | None:
+        """Reuse a matching pool or reject a named and environment key collision."""
+        pool = self._pools.get(key)
+        if pool is not None and (pool.env_hash is not None) != custom_environment:
+            raise ModelValidationError(
+                f"Conflicting inference pool identity '{key}': a named pool and a "
+                "custom environment pool resolve to the same key. "
+                "Choose a different inference_pool_gid."
+            )
+        return pool
+
     async def _get_or_create_with_existing_env(
         self,
         environment_path: str,
@@ -220,8 +233,9 @@ class InferencePoolRegistry:
             raise InferencePoolUnavailable()
         if env_hash in self._failed_pools:
             raise InferencePoolUnavailable(f"pool {env_hash} with failed cleanup")
-        if env_hash in self._pools:
-            return self._pools[env_hash]
+        existing = self._get_existing_pool(env_hash, custom_environment=True)
+        if existing is not None:
+            return existing
 
         env = Environment(
             env_path=expanded_environment_path,
@@ -239,10 +253,7 @@ class InferencePoolRegistry:
         return pool
 
     async def _get_or_create_with_tarball(self, model: MLModel) -> InferencePool:
-        """
-        Creates or returns the InferencePool for a model that uses a
-        tarball as a Python environment.
-        """
+        """Resolve a tarball-backed pool, or a named or default pool."""
         env_tarball = _get_env_tarball(model)
         inference_pool_gid = (
             model.settings.parameters.inference_pool_gid
@@ -259,15 +270,20 @@ class InferencePoolRegistry:
                 raise InferencePoolUnavailable(
                     f"pool {inference_pool_gid} with failed cleanup"
                 )
-            if inference_pool_gid not in self._pools:
-                self._pools[inference_pool_gid] = InferencePool(
-                    self._settings,
-                    pool_gid=inference_pool_gid,
-                    on_worker_stop=self._on_worker_stop,
-                    on_worker_load=self._on_worker_load,
-                    on_worker_unload=self._on_worker_unload,
-                )
-            return self._pools[inference_pool_gid]
+            existing = self._get_existing_pool(
+                inference_pool_gid, custom_environment=False
+            )
+            if existing is not None:
+                return existing
+            pool = InferencePool(
+                self._settings,
+                pool_gid=inference_pool_gid,
+                on_worker_stop=self._on_worker_stop,
+                on_worker_load=self._on_worker_load,
+                on_worker_unload=self._on_worker_unload,
+            )
+            self._pools[inference_pool_gid] = pool
+            return pool
 
         env_hash = await compute_hash_of_file(env_tarball)
         if inference_pool_gid is not None:
@@ -277,8 +293,9 @@ class InferencePoolRegistry:
             raise InferencePoolUnavailable()
         if env_hash in self._failed_pools:
             raise InferencePoolUnavailable(f"pool {env_hash} with failed cleanup")
-        if env_hash in self._pools:
-            return self._pools[env_hash]
+        existing = self._get_existing_pool(env_hash, custom_environment=True)
+        if existing is not None:
+            return existing
 
         env = await self._extract_tarball(env_hash, env_tarball)
         if self._closing:
@@ -370,10 +387,7 @@ class InferencePoolRegistry:
                 "`settings.json` or `MLSERVER_PARALLEL_WORKERS`."
             )
 
-            # NOTE: This is a remnant from the previous architecture for parallel
-            # workers, where each worker had its own pool.
-            # For backwards compatibility, we will respect when a model disables
-            # parallel inference.
+            # Preserve the model-level opt-out for backward compatibility.
             if model_settings.parallel_workers <= 0:
                 return False
 
@@ -393,14 +407,10 @@ class InferencePoolRegistry:
 
         parameters = model_settings.parameters
         if not parameters or not parameters.environment_tarball:
-            # If model is not using a custom environment, instantiate the model
-            # as normal.
             return model_initialiser(model_settings)
 
-        # Otherwise, return a dummy model for now and wait for the load_model
-        # hook to create the actual thing.
-        # This avoids instantiating the model's actual class within the
-        # main process.
+        # With a tarball configured, use a placeholder so the runtime is
+        # instantiated in the worker during model load.
         return MLModel(model_settings)
 
     async def _get_pool_lock(

@@ -333,19 +333,10 @@ To learn more about the OIP and how MLServer content types work, please have a l
 
 ## 05 Creating Model Replicas
 
-Say you need to meet the demand of a high number of users and one model might not be enough, or is not using
-all of the resources of the virtual machine instance it was allocated to. What we can do in this case is
-to create multiple replicas of our model to increase the throughput of the requests that come in. This
-can be particularly useful at the peak times of our server. To do this, we need to tweak the settings of
-our server via the `settings.json` file. In it, we'll add the number of independent models we want to
-have to the parameter `"parallel_workers": 3`.
-
-Let's stop our server, change the settings of it, start it again, and test it.
-
+Stop the server and create `similarity_model/settings.json` with the
+following content. If the file already exists, add the setting to it.
 
 ```json
-# similarity_model/settings.json
-
 {
     "parallel_workers": 3
 }
@@ -358,10 +349,13 @@ mlserver start similarity_model
 
 ![multiplemodels](../assets/multiple_models.png)
 
-As you can see in the output of the terminal in the picture above, we now have 3 models running in
-parallel. The reason you might see 4 is because, by default, MLServer will print the name of the
-initialized model if it is one or more, and it will also print one for each of the replicas
-specified in the settings.
+The default pool has three worker processes, each with a copy of
+`doc-sim-model`. The example log above shows four successful load messages.
+Three come from the workers, and the main server logs one when it registers
+the model for serving.
+
+See [Parallel Inference](../user-guide/parallel-inference.md#model-groups-and-worker-sizing)
+for how to compare worker counts at a fixed load.
 
 Let's get a few more [twin films examples](https://en.wikipedia.org/wiki/Twin_films) to test our
 server. Get as creative as you'd like. 💡

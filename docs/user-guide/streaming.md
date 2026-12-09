@@ -28,7 +28,12 @@ The stub method for streaming to be used by the client is `ModelStreamInfer`.
 
 ## Limitation
 
-There are three main limitations of the streaming support in MLServer:
+Streaming has the following requirements.
 
-- the `parallel_workers` setting should be set to `0` to disable distributed workers (to be addressed in future releases)
+- Run models that use a custom `predict_stream` implementation in the main
+  server process. Set model-level `parallel_workers` to `0` to opt that model
+  out, or set server-level `parallel_workers` to `0` to disable parallel
+  inference for all models. For a parallel model, the built-in streaming
+  fallback passes the first input to a worker's `predict` method and yields
+  one response.
 - for REST, the `gzip_enabled` setting should be set to `false` to disable GZIP compression, as streaming is not compatible with GZIP compression (see issue [here]( https://github.com/encode/starlette/issues/20#issuecomment-704106436))

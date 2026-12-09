@@ -11,20 +11,17 @@ section](#concurrency-in-python) below.
 
 By default, MLServer will spin up a pool with only one worker process to run
 inference.
-All models will be loaded uniformly across the inference pool workers.
+Every worker in a pool loads each model assigned to that pool.
 To read more about advanced settings, please see the [usage section
 below](#usage).
 
 ## Concurrency in Python
 
 The [Global Interpreter Lock
-(GIL)](https://wiki.python.org/moin/GlobalInterpreterLock) is a mutex lock that
-exists in most Python interpreters (e.g. CPython).
-Its main purpose is to lock Python’s execution so that it only runs on a single
-processor at the same time.
-This simplifies certain things to the interpreter.
-However, it also adds the limitation that a **single Python process will never
-be able to leverage multiple cores**.
+(GIL)](https://wiki.python.org/moin/GlobalInterpreterLock) in CPython allows
+only one thread to execute Python bytecode at a time within an interpreter.
+Native inference runtimes can release the GIL and use multiple CPU threads
+within one worker.
 
 When we think about MLServer's support for [multi-model serving via the Model
 Repository](../examples/model-repository/README.md), this could lead to scenarios where a
@@ -36,7 +33,8 @@ to scale inference for a single model**.
 To work around this limitation, MLServer offloads the model inference to a pool
 of workers, where each worker is a separate Python process (and thus has its
 own separate GIL).
-This means that we can get full access to the underlying hardware.
+Workers can execute Python code in parallel within the CPU resources available
+to the server.
 
 ### Overhead
 
@@ -54,23 +52,61 @@ methods**, where it can take a large percentage of the overall time.
 In these cases (which can only be assessed on a model-by-model basis), the user
 has the option to [disable the parallel inference feature](#usage).
 
-For regular models where inference can take a bit more time, this overhead is
-usually offset by the benefit of having multiple cores to compute inference on.
+The trade-off depends on the workload. Measure throughput and latency at the
+same offered load before increasing the worker count.
 
 ## Usage
 
-By default, MLServer will always create an inference pool with one single
-worker.
-The number of workers (i.e. the size of the inference pool) can be adjusted
-globally through the server-level `parallel_workers` setting.
+MLServer defaults to one worker per inference pool.
 
 ### `parallel_workers`
 
 The `parallel_workers` field of the `settings.json` file (or alternatively, the
-`MLSERVER_PARALLEL_WORKERS` global environment variable) controls the size of
-MLServer's inference pool.
-The expected values are:
+`MLSERVER_PARALLEL_WORKERS` environment variable) sets the worker count per
+pool.
 
-- `N`, where `N > 0`, will create a pool of `N` workers.
-- `0`, will disable the parallel inference feature.
-  In other words, inference will happen within the main MLServer process.
+- A positive integer sets the number of workers in each pool.
+- `0` disables parallel inference for the server. Inference runs in the main
+  process.
+- Negative server values fail settings validation.
+
+### Model groups and worker sizing
+
+The server starts a default pool when `parallel_workers` is positive, even
+when the pool has no models. Parallel models using the server's Python
+environment use the default pool if their group ID is absent or empty. To
+place them in a named pool, set `parameters.inference_pool_gid` to the same
+nonempty string in their `model-settings.json` files. For custom environments,
+the environment identity and group ID together determine the pool. Within
+the same custom environment, an empty string and no group ID select separate
+pools.
+
+If a group ID for the server's environment matches the key of a custom
+environment pool, MLServer rejects the conflicting load and keeps the
+existing pool serving. Choose a different group ID to resolve the conflict.
+
+For two ONNX models A and B, the following counts exclude the main server and
+multiprocessing helper processes.
+
+| Settings | Inference workers | ONNX sessions |
+| --- | ---: | ---: |
+| A and B in the default pool, `parallel_workers: 1` | 1 | 2 |
+| A and B in the default pool, `parallel_workers: 2` | 2 | 4 |
+| Different nonempty group IDs for A and B, `parallel_workers: 1` | 3, including the idle default worker | 2 |
+
+A pool takes its own copy of the server settings when created and uses it
+for initial and replacement workers. A replacement worker reloads the
+committed models in its own pool. CUDA workers in multiple pools can use
+the same visible device. Account for all their sessions within that device's
+memory budget and configure device assignment separately from grouping.
+
+The deprecated model-level `parallel_workers` setting still allows a model to
+opt out with `0` or a negative value.
+Positive and omitted model values use the server setting. Use separate
+deployments if groups need different worker counts.
+
+Use the mixed-model benchmark in `benchmarking/README.md` to compare worker
+counts at the same offered load and resource limits. Measure
+per-model throughput and latency, CPU contention, and host and device memory
+before increasing the count. Include native runtime threads and idle pools when
+estimating the cost of a configuration.

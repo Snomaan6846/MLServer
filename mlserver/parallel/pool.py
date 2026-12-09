@@ -124,13 +124,10 @@ class WorkerRegistry:
 
 class InferencePool:
     """
-    The InferencePool class represents a pool of workers where we can run
-    inference on.
+    Manage worker processes that each load the models assigned to this pool.
 
-    Under the hood, it's responsible for managing a pool of multiprocessing
-    workers, where the model is loaded.
-    This approach lets MLServer work around the GIL to make sure that inference
-    can occur in parallel across multiple models or instances of a model.
+    The pool copies the server settings at construction and uses that copy
+    for initial and replacement workers.
     """
 
     # Shared counter across all instances - created on first use (lazy init
@@ -186,7 +183,7 @@ class InferencePool:
         self._quarantined_workers: dict[int, Worker] = {}
         self._retired_models: WeakSet[MLModel] = WeakSet()
         self._operation_lock = asyncio.Lock()
-        self._settings = settings
+        self._settings = settings.model_copy(deep=True)
         self._response_queue: Queue[ModelResponseMessage] | None = None
         self._owned_dispatcher: Dispatcher | None = None
         self._transport_directory: TemporaryDirectory[str] | None = None
