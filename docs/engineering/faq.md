@@ -85,9 +85,10 @@ Reloading an already-loaded version prepares a replacement while the current ins
 
 ### How does parallel inference work?
 
-When `parallel_workers > 1`, MLServer spawns separate Python processes for inference.
-Each worker loads its own copy of the model, bypassing the GIL for CPU-bound workloads.
-The main process dispatches requests to workers via multiprocessing queues.
+A positive server-level `parallel_workers` value sets the number of worker
+processes per pool. Each worker loads a copy of every model assigned to its
+pool. The main process dispatches requests to those workers. Set the server
+value to `0` to run inference in the main process.
 
 ### What is adaptive batching?
 
@@ -141,8 +142,9 @@ This sets the limit to 100 MB (value is in bytes).
 
 ### Models load slowly in parallel mode
 
-Each parallel worker loads its own copy of the model sequentially.
-Loading time scales linearly with `parallel_workers`.
+MLServer dispatches model loads concurrently to the workers in the model's
+pool. Each worker loads its own copy. Load time depends on the model and on
+competition for CPU, storage bandwidth, and device resources.
 For large models, consider:
 
 - Reducing `parallel_workers` and using adaptive batching instead

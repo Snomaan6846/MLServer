@@ -18,7 +18,9 @@ root of the model repository. They can also be set with environment variables.
 | `rest_worker_binary` | `false` | `MLSERVER_REST_WORKER_BINARY` |
 | `parallel_inference_transport` | `"queue"` | `MLSERVER_PARALLEL_INFERENCE_TRANSPORT` |
 
-For example, the following enables all four options with two worker processes:
+For example, the following sets two inference workers per pool, enables raw FP32
+gRPC inputs and REST binary tensors, processes REST JSON in workers, and selects
+ZeroMQ for inference transport.
 
 ```json
 {
