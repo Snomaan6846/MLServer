@@ -15,6 +15,7 @@ from threading import Lock, get_ident
 from typing import TYPE_CHECKING, TypeVar
 
 from .errors import ModelDraining, ModelNotReady
+from .inference_capacity import InferenceCapacity, current_input
 
 if TYPE_CHECKING:
     from .model import MLModel
@@ -46,10 +47,14 @@ class ModelInstanceMap(MutableMapping["MLModel", T]):
 
 class _RequestUse:
     def __init__(
-        self, pending: set[asyncio.Future[None]], on_idle: Callable[[], None]
+        self,
+        pending: set[asyncio.Future[None]],
+        on_idle: Callable[[], None],
+        on_complete: Callable[[], None] | None,
     ) -> None:
         self._pending = pending
         self._on_idle = on_idle
+        self._on_complete = on_complete
         self._done = asyncio.get_running_loop().create_future()
         pending.add(self._done)
         self._owners = 1
@@ -78,6 +83,9 @@ class _RequestUse:
             loop.call_soon_threadsafe(self._complete)
 
     def _complete(self) -> None:
+        if self._on_complete is not None:
+            self._on_complete()
+            self._on_complete = None
         self._pending.remove(self._done)
         self._done.set_result(None)
         if not self._pending:
@@ -177,9 +185,16 @@ def use_inference(uses: InferenceUses) -> Iterator[None]:
         _current.reset(token)
 
 
-def retain_inference() -> Callable[[], None] | None:
-    """Extend every request's lifetime across a single or batched handoff."""
-    releases = tuple(use.release for use in _current.get() if use.retain())
+def retain_inference(*, capacity_only: bool = False) -> Callable[[], None] | None:
+    """Extend request lifetimes across a single or batched handoff.
+
+    With capacity_only, retain only requests with capacity accounting enabled.
+    """
+    releases = tuple(
+        use.release
+        for use in _current.get()
+        if (not capacity_only or use._on_complete is not None) and use.retain()
+    )
     if not releases:
         return None
 
@@ -212,6 +227,7 @@ class InferenceAdmission:
         self._uses: ModelInstanceMap[set[asyncio.Future[None]]] = ModelInstanceMap()
         self._draining: set[int] = set()
         self.closed = False
+        self.capacity: InferenceCapacity | None = None
 
     def is_draining(self, model: "MLModel") -> bool:
         return (
@@ -236,6 +252,8 @@ class InferenceAdmission:
     ) -> Iterator["MLModel"]:
         self.check(model, name, version)
 
+        capacity = self.capacity
+        on_complete = self._reserve(model, capacity) if capacity is not None else None
         pending = self._uses.setdefault(model, set())
 
         # Completion removes the entry synchronously on the admission loop.
@@ -243,7 +261,7 @@ class InferenceAdmission:
         def forget_idle() -> None:
             del self._uses[model]
 
-        use = _RequestUse(pending, forget_idle)
+        use = _RequestUse(pending, forget_idle, on_complete)
         with use_inference((use,)):
             try:
                 on_admission = _on_admission.get()
@@ -252,6 +270,21 @@ class InferenceAdmission:
                 yield model
             finally:
                 use.release()
+
+    @staticmethod
+    def _reserve(model: "MLModel", capacity: InferenceCapacity) -> Callable[[], None]:
+        pool = model._dispatcher
+        capacity.acquire(pool)
+        reservation = current_input.get()
+        if reservation is not None and not reservation.retain():
+            reservation = None
+
+        def complete() -> None:
+            capacity.release(pool)
+            if reservation is not None:
+                reservation.release()
+
+        return complete
 
     async def _wait(self, models: Collection["MLModel"]) -> None:
         while futures := {

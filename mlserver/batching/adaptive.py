@@ -2,7 +2,8 @@ import asyncio
 from contextvars import ContextVar
 from time import monotonic
 
-from asyncio import Future, Queue, wait_for, Task
+from asyncio import Future, Queue, Task
+from contextlib import aclosing
 from functools import partial, wraps
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -14,6 +15,7 @@ from ..inference_lifetime import (
     InferenceUses,
     current_inference_uses,
     own_inference_task,
+    retain_inference,
     use_inference,
 )
 from ..logging import logger
@@ -55,6 +57,7 @@ class AdaptiveBatcher:
         self.__requests: Queue[tuple[str, InferenceRequest]] | None = None
         self._async_responses: dict[str, Future[InferenceResponse]] = {}
         self._request_uses: dict[str, InferenceUses] = {}
+        self._queued_releases: dict[str, Callable[[], None]] = {}
         self._batching_task = None
         metrics.register("batch_request_queue", "counter of request queue batch size")
 
@@ -110,6 +113,11 @@ class AdaptiveBatcher:
         internal_id = generate_uuid()
         self._batch_queue_monitor()
         await self._requests.put((internal_id, req))
+        # A cancelled waiter can leave a payload in the queue or in the batch
+        # being assembled. Keep its capacity until the collector drops it.
+        release = retain_inference(capacity_only=True)
+        if release is not None:
+            self._queued_releases[internal_id] = release
 
         loop = asyncio.get_running_loop()
         async_response = loop.create_future()
@@ -164,24 +172,36 @@ class AdaptiveBatcher:
 
         # Empty queue
         for _ in range(self._requests.qsize()):
-            self._requests.get_nowait()
+            internal_id, _ = self._requests.get_nowait()
+            self._release_queued(internal_id)
+
+    def _release_queued(self, internal_id: str) -> None:
+        release = self._queued_releases.pop(internal_id, None)
+        if release is not None:
+            release()
 
     async def _batcher(self):
-        async for batched in self._batch_requests():
-            # We run prediction as a Task to ensure it gets scheduled
-            # immediately.
-            # That way, we can process multiple batches concurrently.
-            uses = tuple(
-                use
-                for internal_id in batched.inference_requests
-                for use in self._request_uses.get(internal_id, ())
+        async with aclosing(self._batch_requests()) as batches:
+            async for batched in batches:
+                self._start_prediction(batched)
+                # The prediction owns this batch while the collector waits again.
+                del batched
+
+    def _start_prediction(self, batched: BatchedRequests) -> None:
+        # We run prediction as a Task to ensure it gets scheduled
+        # immediately.
+        # That way, we can process multiple batches concurrently.
+        uses = tuple(
+            use
+            for internal_id in batched.inference_requests
+            for use in self._request_uses.get(internal_id, ())
+        )
+        with use_inference(uses):
+            task = schedule_with_callback(
+                self._predict_fn(batched.merged_request),
+                partial(self._predict_callback, batched),
             )
-            with use_inference(uses):
-                task = schedule_with_callback(
-                    self._predict_fn(batched.merged_request),
-                    partial(self._predict_callback, batched),
-                )
-                own_inference_task(task)
+            own_inference_task(task)
 
     def _predict_callback(self, batched: BatchedRequests, predict_task: Task):
         try:
@@ -205,44 +225,57 @@ class AdaptiveBatcher:
     async def _batch_requests(self) -> AsyncIterator[BatchedRequests]:
         while not self._requests.empty():
             to_batch: dict[str, InferenceRequest] = {}
+            pending: dict[str, InferenceRequest] | None = None
             deadline = monotonic() + self._max_batch_time
 
             try:
-                while len(to_batch) < self._max_batch_size:
-                    timeout = deadline - monotonic()
-                    if timeout <= 0 and (to_batch or self._requests.empty()):
-                        break
+                try:
+                    while len(to_batch) < self._max_batch_size:
+                        timeout = deadline - monotonic()
+                        if timeout <= 0 and (to_batch or self._requests.empty()):
+                            break
 
-                    internal_id, inference_request = await self._get_request(
-                        timeout=timeout
-                    )
+                        internal_id, inference_request = await self._get_request(
+                            timeout=timeout
+                        )
 
-                    future = self._async_responses.get(internal_id)
-                    if future is None or future.done():
-                        continue
+                        future = self._async_responses.get(internal_id)
+                        if future is None or future.done():
+                            del inference_request
+                            self._release_queued(internal_id)
+                            continue
 
-                    to_batch[internal_id] = inference_request
-            except asyncio.TimeoutError:
-                # NOTE: Hit timeout, continue
-                pass
+                        to_batch[internal_id] = inference_request
+                        del inference_request
+                except asyncio.TimeoutError:
+                    # NOTE: Hit timeout, continue
+                    pass
 
-            # Callers can cancel while a selected item waits for the rest
-            # of the batch. Only dispatch entries still owned at this point.
-            pending = {
-                internal_id: request
-                for internal_id, request in to_batch.items()
-                if (future := self._async_responses.get(internal_id)) is not None
-                and not future.done()
-            }
-            if pending:
-                yield BatchedRequests(pending)
+                # Callers can cancel while a selected item waits for the rest
+                # of the batch. Only dispatch entries still owned at this point.
+                pending = {
+                    internal_id: request
+                    for internal_id, request in to_batch.items()
+                    if (future := self._async_responses.get(internal_id)) is not None
+                    and not future.done()
+                }
+                if pending:
+                    yield BatchedRequests(pending)
+            finally:
+                # Drop the collector's payload references before returning
+                # capacity. The prediction already owns any surviving inputs.
+                pending = None
+                while to_batch:
+                    internal_id, payload = to_batch.popitem()
+                    del payload
+                    self._release_queued(internal_id)
 
     async def _get_request(self, timeout: float) -> tuple[str, InferenceRequest]:
         if not self._requests.empty():
             return await self._requests.get()
 
-        read_op = self._requests.get()
-        return await wait_for(read_op, timeout=timeout)
+        async with asyncio.timeout(timeout):
+            return await self._requests.get()
 
 
 def adaptive_batching(f: Callable[[InferenceRequest], Awaitable[InferenceResponse]]):

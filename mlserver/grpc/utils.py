@@ -7,7 +7,12 @@ from fastapi import status
 from grpc import ServicerContext
 
 from .logging import logger
-from ..errors import MLServerError, ModelDraining
+from ..errors import (
+    InferenceOverloaded,
+    InferencePayloadTooLarge,
+    MLServerError,
+    ModelDraining,
+)
 
 
 STATUS_CODE_MAPPING = {
@@ -36,6 +41,8 @@ def to_metadata(headers: dict[str, str]) -> tuple[tuple[str, str], ...]:
 
 
 def _grpc_status_code(err: MLServerError):
+    if isinstance(err, (InferenceOverloaded, InferencePayloadTooLarge)):
+        return grpc.StatusCode.RESOURCE_EXHAUSTED
     if isinstance(err, ModelDraining):
         return grpc.StatusCode.UNAVAILABLE
     return STATUS_CODE_MAPPING.get(err.status_code, grpc.StatusCode.UNKNOWN)
@@ -46,7 +53,8 @@ def handle_mlserver_error(f: Callable):
         try:
             return await f(self, request, context)
         except MLServerError as err:
-            logger.exception(err)
+            if not isinstance(err, (InferenceOverloaded, InferencePayloadTooLarge)):
+                logger.exception(err)
             await context.abort(code=_grpc_status_code(err), details=str(err))
         except Exception as err:
             logger.exception(err)
@@ -62,7 +70,8 @@ def handle_mlserver_stream_error(f: Callable):
                 async for response in stream:
                     yield response
         except MLServerError as err:
-            logger.exception(err)
+            if not isinstance(err, (InferenceOverloaded, InferencePayloadTooLarge)):
+                logger.exception(err)
             await context.abort(code=_grpc_status_code(err), details=str(err))
         except Exception as err:
             logger.exception(err)

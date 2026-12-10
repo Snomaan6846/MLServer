@@ -840,10 +840,10 @@ class InferencePool:
         message: ModelUpdateMessage,
         observers: _RecoveryObservers | None = None,
     ) -> None:
-        self._quarantined_workers.update(self._dispatcher._ready_workers)
+        # Selection can run on a foreign prediction loop. Capture and withdraw
+        # the routing snapshot under the same lock used to select a worker.
+        self._quarantined_workers.update(self._dispatcher.pause_routing())
         logger.debug("Starting model-update recovery on %s", self.name)
-        self._dispatcher._ready_workers.clear()
-        self._dispatcher._reset_round_robin()
         previous = self._recovery_task
 
         async def recover():

@@ -43,3 +43,52 @@ cancellation can keep the CLI alive beyond this timeout. See the
 
 .. autopydantic_settings:: mlserver.settings.Settings
 ```
+
+## Inference admission limits
+
+Set `inference_max_outstanding_per_pool` to bound accepted inference work in
+each parallel pool. Models served in the main process share one limit. A slot
+covers one logical request, including one streaming call, even when several
+unary requests are combined into one physical batch. MLServer keeps the slot
+until execution settles, including work that continues after cancellation.
+Queued batch inputs remain charged until discarded or handed off to execution.
+The limits also apply to model-registered REST routes. Management, recovery,
+and health checks do not reserve inference capacity.
+
+Set both `inference_input_budget_bytes` and `inference_max_input_bytes` to
+bound input admitted by the REST and gRPC application. Both values must be
+positive, and the per-call limit must fit within the server budget. Each call
+reserves the maximum input size from the shared server budget before the
+application reads a REST body, reads a gRPC stream, or decodes a unary protobuf
+request. A 16 MiB budget with a 1 MiB reservation admits up to 16 such calls,
+including uploads and streams awaiting their first messages. A reservation stays
+charged while the handler or retained inference owns the input.
+
+The request limit counts actual REST body bytes, including chunked bodies. If
+MLServer decompresses gzip, it bounds the expanded body separately at the same
+limit. For gRPC, the limit counts serialized protobuf bytes across all messages
+consumed in a call. These limits bound admitted input bytes and call counts.
+Allow additional memory for decoding, batching copies, native allocations,
+outputs, and transport buffers. The gRPC transport may receive and buffer
+a serialized message before the application sees it. Use
+`grpc_max_message_length` to bound individual messages at that layer and
+deployment timeouts to bound how long idle uploads or streams can occupy a
+reservation.
+
+Admission rejects immediately when capacity is exhausted. REST reports HTTP
+429 for capacity exhaustion and 413 for oversized inputs. gRPC reports
+`RESOURCE_EXHAUSTED` for either. Existing client deadlines and model drain
+responses keep their usual semantics. All three limits are disabled by
+default. Set all three to bound both accepted work and ingress. Worker
+selection remains round-robin.
+
+When at least one admission limit is enabled, the configured metrics endpoint
+reports replica-wide values without model or pool labels.
+`mlserver_inference_input_reserved_bytes` and
+`mlserver_inference_input_before_admission` track input occupancy and remain
+zero if the input byte limits are disabled. `mlserver_inference_outstanding`
+tracks admitted logical requests still owned. The counters
+`mlserver_inference_admitted_total` and `mlserver_inference_settled_total`
+track admissions and settlements. Settled work includes confirmed
+non-delivery and worker exit. A drop in client waiters does not imply a
+drop in outstanding work.

@@ -17,6 +17,7 @@ from prometheus_client import (
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
 from ..model import MLModel
+from ..inference_capacity import InputReservation
 from ..inference_lifetime import (
     _StreamLifetime,
     inference_cleanup,
@@ -87,6 +88,10 @@ class DataPlane:
             "Model infer request duration",
             ["model", "version"],
         )
+
+    def reserve_input(self) -> AbstractContextManager[InputReservation | None]:
+        capacity = self._model_registry._admission.capacity
+        return capacity.input() if capacity is not None else nullcontext()
 
     @property
     def is_startup_complete(self) -> bool:

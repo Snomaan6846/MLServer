@@ -14,7 +14,9 @@ from mlserver.parallel.messages import (
     ModelRequestMessage,
 )
 from mlserver.parallel.worker import Worker
+from mlserver.parallel.pool import InferencePool
 from mlserver.parallel.utils import terminate_queue
+from mlserver.settings import Settings
 
 
 async def test_on_worker_stop(dispatcher: Dispatcher):
@@ -54,6 +56,88 @@ async def test_dispatch_request_no_ready_workers(
 
     with pytest.raises(NoWorkersAvailable):
         await dispatcher.dispatch_request(inference_request_message)
+
+
+@pytest.mark.parametrize("transition", ["stop", "recovery"])
+async def test_routing_clear_is_atomic_with_foreign_selection(
+    monkeypatch, load_message, transition
+):
+    # Purpose: A foreign-loop prediction may select a worker while the owner
+    # loop withdraws routing for shutdown or model-update recovery.
+    # Expect: Selection observes one complete routing snapshot, never a PID
+    # whose dictionary entry has disappeared; later selections are rejected.
+    # Method: Hold selection between the round-robin step and worker lookup.
+    # A second thread starts the real transition. Observe either completion
+    # or lock contention before releasing selection, so ordering uses barriers.
+    worker = cast(Worker, Mock(spec=Worker, pid=42))
+    dispatcher = Dispatcher({42: worker}, Mock())
+    selected, release, contended = Event(), Event(), Event()
+    lock = dispatcher._async_responses._lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(False):
+                contended.set()
+                lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            lock.release()
+
+    class PausedSelection:
+        def __next__(self):
+            selected.set()
+            assert release.wait(5), "Selection was not released"
+            return 42
+
+    monkeypatch.setattr(dispatcher._async_responses, "_lock", ObservedLock())
+    monkeypatch.setattr(dispatcher, "_workers_round_robin", PausedSelection())
+
+    async def change_routing():
+        if transition == "stop":
+            await dispatcher.stop()
+        else:
+            # Pool construction owns no native resources until start(). Only
+            # the real recovery handoff is needed to withdraw routing here.
+            pool = InferencePool(Settings())
+            pool._owned_dispatcher = dispatcher
+
+            async def settled_recovery(*args):
+                pass
+
+            # Exercise the actual routing handoff without delivering model
+            # updates to the Worker double or starting native resources.
+            monkeypatch.setattr(pool, "_recover_update", settled_recovery)
+            dispatch = asyncio.get_running_loop().create_future()
+            dispatch.set_result(None)
+            pool._begin_recovery(dispatch, load_message)
+            assert pool._recovery_task is not None
+            await pool._recovery_task
+
+    selection = asyncio.create_task(asyncio.to_thread(dispatcher._get_worker))
+    change = observation = None
+    try:
+        assert await asyncio.to_thread(selected.wait, 5)
+        change = asyncio.create_task(
+            asyncio.to_thread(lambda: asyncio.run(change_routing()))
+        )
+        observation = asyncio.create_task(asyncio.to_thread(contended.wait, 5))
+        done, _ = await asyncio.wait(
+            (change, observation), timeout=5, return_when=asyncio.FIRST_COMPLETED
+        )
+        assert done, "Routing transition did not reach its synchronization boundary"
+        release.set()
+        assert await asyncio.wait_for(selection, 5) == (worker, 42)
+        await asyncio.wait_for(change, 5)
+        with pytest.raises(NoWorkersAvailable):
+            dispatcher._get_worker()
+    finally:
+        release.set()
+        await asyncio.gather(
+            *(task for task in (selection, change, observation) if task is not None),
+            return_exceptions=True,
+        )
+        await dispatcher.stop()
 
 
 async def test_dispatch_update_load_no_workers(

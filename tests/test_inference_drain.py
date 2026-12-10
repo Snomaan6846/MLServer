@@ -13,6 +13,8 @@ from grpc import aio
 from httpx import ASGITransport, AsyncClient, RemoteProtocolError, TransportError
 from starlette.requests import ClientDisconnect
 
+from mlserver.errors import InferenceOverloaded
+from mlserver.inference_capacity import InferenceCapacity
 from mlserver.grpc.converters import ModelInferRequestConverter
 from mlserver.grpc.dataplane_pb2_grpc import GRPCInferenceServiceStub
 from mlserver.handlers.custom import custom_handler
@@ -322,6 +324,8 @@ async def test_cancelled_worker_waiter_keeps_the_model_until_execution_settles(
     sum_model_settings, terminal
 ):
     registry = MultiModelRegistry()
+    capacity = InferenceCapacity(1, None, None)
+    registry._admission.capacity = capacity
     model = await registry.load(sum_model_settings)
     worker = Mock(spec=Worker, pid=123)
     dispatcher = Dispatcher({worker.pid: worker}, Mock())
@@ -342,6 +346,9 @@ async def test_cancelled_worker_waiter_keeps_the_model_until_execution_settles(
         with pytest.raises(asyncio.CancelledError):
             await inference
         assert not dispatcher._async_responses._futures
+        with pytest.raises(InferenceOverloaded):
+            with registry._admission.accept(model, model.name):
+                pytest.fail("cancelled caller freed work before completion")
         unload = asyncio.create_task(registry.unload(model.name))
         async with asyncio.timeout(5):
             while not registry._admission.is_draining(model):
@@ -358,6 +365,7 @@ async def test_cancelled_worker_waiter_keeps_the_model_until_execution_settles(
         dispatcher.confirm_worker_exit(worker)
         assert not dispatcher._executions
         assert not registry._admission._uses
+        assert not capacity._outstanding
     finally:
         dispatcher.confirm_worker_exit(worker)
         inference.cancel()
@@ -374,6 +382,8 @@ async def test_exit_before_queue_registration_cannot_strand_execution(
     sum_model_settings, monkeypatch
 ):
     registry = MultiModelRegistry(model_operation_timeout=1)
+    capacity = InferenceCapacity(1, None, None)
+    registry._admission.capacity = capacity
     model = await registry.load(sum_model_settings)
     worker = Mock(spec=Worker, pid=123)
     dispatcher = Dispatcher({worker.pid: worker}, Mock())
@@ -392,6 +402,7 @@ async def test_exit_before_queue_registration_cannot_strand_execution(
                 await asyncio.wait_for(dispatcher.dispatch_request(request), 1)
         worker.send_request.assert_not_called()
         assert not dispatcher._executions
+        assert not capacity._outstanding
         assert not dispatcher._async_responses._futures
     finally:
         dispatcher.confirm_worker_exit(worker)
@@ -404,6 +415,8 @@ async def test_uncertain_queue_send_waits_for_worker_outcome(
     sum_model_settings, monkeypatch
 ):
     registry = MultiModelRegistry(model_operation_timeout=0.1)
+    capacity = InferenceCapacity(1, None, None)
+    registry._admission.capacity = capacity
     model = await registry.load(sum_model_settings)
     worker = Mock(spec=Worker, pid=123)
     dispatcher = Dispatcher({worker.pid: worker}, Mock())
@@ -422,6 +435,9 @@ async def test_uncertain_queue_send_waits_for_worker_outcome(
         with registry._admission.accept(model, model.name):
             with pytest.raises(OSError, match="interrupted handoff"):
                 await dispatcher.dispatch_request(request)
+        with pytest.raises(InferenceOverloaded):
+            with registry._admission.accept(model, model.name):
+                pytest.fail("uncertain delivery freed the work slot")
         delivered = await asyncio.to_thread(queue.get, True, 3)
         assert delivered.id == request.id
         assert not dispatcher._async_responses._futures
@@ -434,6 +450,7 @@ async def test_uncertain_queue_send_waits_for_worker_outcome(
             with pytest.raises(ValueError, match="closed"):
                 await dispatcher.dispatch_request(request)
         assert not dispatcher._executions
+        assert not capacity._outstanding
         await registry.unload(model.name)
     finally:
         queue.close()

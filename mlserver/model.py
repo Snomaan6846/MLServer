@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Callable, Collection
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .codecs import (
     encode_response_output,
@@ -27,6 +27,9 @@ from .types import (
     Parameters,
 )
 
+if TYPE_CHECKING:
+    from .parallel.dispatcher import Dispatcher
+
 
 def _generate_metadata_index(
     metadata_tensors: list[MetadataTensor] | None,
@@ -51,6 +54,7 @@ class MLModel:
     # A replacement must revoke bound HTTP routes before old cleanup can suspend.
     _retire_routes: tuple[Callable[[], None], ...] = ()
     _pending_worker_swaps: Collection[object] = ()
+    _dispatcher: "Dispatcher | None" = None
 
     def __init__(self, settings: ModelSettings):
         self._settings = settings
