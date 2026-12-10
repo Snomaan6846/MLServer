@@ -59,8 +59,8 @@ def _socket(context: zmq.asyncio.Context, kind: int, owned: set[Any]) -> Any:
     # A returned native handle needs an actionable owner before configuration
     # or its rollback can fail. Publication into usable routing happens later.
     owned.add(sock)
-    # Preserve Queue's unbounded admission policy. Resource limits and request
-    # admission remain the server's responsibility, rather than an IPC change.
+    # Leave the IPC high-water marks disabled. The server enforces any
+    # configured inference admission limits before dispatch.
     try:
         sock.setsockopt(zmq.SNDHWM, 0)
         sock.setsockopt(zmq.RCVHWM, 0)

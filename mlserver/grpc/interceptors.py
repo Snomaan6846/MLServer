@@ -1,10 +1,21 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from functools import partial
 from timeit import default_timer
+from typing import TYPE_CHECKING
+
+from google.protobuf.message import DecodeError
 
 from mlserver.grpc import dataplane_pb2 as pb
 from grpc.aio import ServerInterceptor, ServicerContext
-from grpc import HandlerCallDetails, RpcMethodHandler, RpcError, StatusCode
+from grpc import (
+    HandlerCallDetails,
+    RpcMethodHandler,
+    RpcError,
+    StatusCode,
+    stream_stream_rpc_method_handler,
+    unary_unary_rpc_method_handler,
+)
 
 from prometheus_client import Counter
 from py_grpc_prometheus.prometheus_server_interceptor import (
@@ -13,6 +24,12 @@ from py_grpc_prometheus.prometheus_server_interceptor import (
 )
 
 from .logging import logger
+from .utils import _grpc_status_code
+from ..errors import MLServerError
+from ..inference_capacity import InputReservation, bind_input
+
+if TYPE_CHECKING:
+    from ..handlers import DataPlane
 
 
 _GRPC_HEALTH_METHODS = frozenset(
@@ -22,6 +39,81 @@ _GRPC_HEALTH_METHODS = frozenset(
         "/inference.GRPCInferenceService/ModelReady",
     }
 )
+
+
+class InferenceInputInterceptor(ServerInterceptor):
+    """Reserve capacity and decode inference messages at the transport boundary."""
+
+    def __init__(self, data_plane: "DataPlane") -> None:
+        self._data_plane = data_plane
+
+    @staticmethod
+    def _decode(
+        raw: bytes, reservation: InputReservation | None
+    ) -> pb.ModelInferRequest:
+        if reservation is not None:
+            reservation.receive(len(raw))
+        try:
+            return pb.ModelInferRequest.FromString(raw)
+        except DecodeError as error:
+            raise MLServerError("Invalid inference protobuf message") from error
+
+    async def intercept_service(
+        self,
+        continuation: Callable[[HandlerCallDetails], Awaitable[RpcMethodHandler]],
+        handler_call_details: HandlerCallDetails,
+    ) -> RpcMethodHandler:
+        handler = await continuation(handler_call_details)
+        if handler is None:
+            return handler
+        method = handler_call_details.method
+        if method == "/inference.GRPCInferenceService/ModelInfer":
+
+            async def unary(raw: bytes, context: ServicerContext):
+                try:
+                    with (
+                        self._data_plane.reserve_input() as reservation,
+                        bind_input(reservation),
+                    ):
+                        return await handler.unary_unary(
+                            self._decode(raw, reservation), context
+                        )
+                except MLServerError as error:
+                    await context.abort(_grpc_status_code(error), str(error))
+
+            return unary_unary_rpc_method_handler(
+                unary, response_serializer=handler.response_serializer
+            )
+        if method == "/inference.GRPCInferenceService/ModelStreamInfer":
+
+            async def stream(
+                frames: AsyncIterator[bytes], context: ServicerContext
+            ) -> AsyncIterator[pb.ModelInferResponse]:
+                try:
+                    with self._data_plane.reserve_input() as reservation:
+
+                        async def decoded() -> AsyncIterator[pb.ModelInferRequest]:
+                            async for raw in frames:
+                                yield self._decode(raw, reservation)
+
+                        async with aclosing(
+                            handler.stream_stream(decoded(), context)
+                        ) as replies:
+                            while True:
+                                # gRPC can finalize a suspended handler in a
+                                # different context if writing the response fails.
+                                with bind_input(reservation):
+                                    response = await anext(replies, None)
+                                if response is None:
+                                    break
+                                yield response
+                except MLServerError as error:
+                    await context.abort(_grpc_status_code(error), str(error))
+
+            return stream_stream_rpc_method_handler(
+                stream, response_serializer=handler.response_serializer
+            )
+        return handler
 
 
 class LoggingInterceptor(ServerInterceptor):

@@ -8,7 +8,7 @@ import gc
 from concurrent.futures import Future
 from contextlib import nullcontext
 from contextvars import copy_context
-from multiprocessing import get_context
+from multiprocessing import get_context, get_start_method, set_start_method
 from pathlib import Path
 import tempfile
 from threading import Event, Thread
@@ -18,6 +18,7 @@ import weakref
 import pytest
 import zmq
 
+from mlserver.inference_capacity import InferenceCapacity, bind_input
 from mlserver.inference_lifetime import InferenceAdmission
 from mlserver.parallel.dispatcher import Dispatcher
 from mlserver.parallel.errors import WorkerStop
@@ -76,56 +77,85 @@ async def test_revocation_reports_non_delivery_only_when_native_send_failed(
         await parent.close()
 
 
-async def test_cancelled_dispatch_does_not_hold_model_for_unsent_frame(
-    sum_model_settings,
-):
-    from mlserver.parallel.zmq import create_endpoint
-
-    with tempfile.TemporaryDirectory(prefix="mls-unsent-") as directory:
-        path = Path(directory)
-        responses = get_context("spawn").Queue()
-        setattr(responses, "_zmq_reply_endpoint", create_endpoint(path, "r"))
-        worker = Mock(
-            spec=Worker, pid=42, _zmq_request_endpoint=create_endpoint(path, "q")
-        )
-        dispatcher = Dispatcher({worker.pid: worker}, responses)
-        registry = MultiModelRegistry(
-            model_initialiser=lambda settings: ParallelModel(
-                MLModel(settings), dispatcher
-            )
-        )
-        model = caller = None
-
-        async def infer():
-            with registry._admission.accept(model, model.name):
-                await model.predict(InferenceRequest(inputs=[]))
-
+class TestCancelledUnsentFrame:
+    @pytest.fixture
+    def settings(self, request: pytest.FixtureRequest):
+        # The autouse logger requests the parallel settings fixture, which
+        # selects spawn before the test body runs.
+        start_method = get_start_method(allow_none=True)
         try:
-            dispatcher.start()
-            model = await registry.load(sum_model_settings)
-            caller = asyncio.create_task(infer())
-            await asyncio.wait_for(
-                wait_until(lambda: bool(dispatcher._transport._pending_sends)), 5
-            )
-            assert dispatcher._executions
-            caller.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await caller
-            await asyncio.wait_for(registry.unload(model.name), 5)
-            assert not dispatcher._executions
-            assert not dispatcher._transport._pending_sends
+            yield request.getfixturevalue("settings")
         finally:
-            if caller is not None:
-                caller.cancel()
-                await asyncio.gather(caller, return_exceptions=True)
+            set_start_method(start_method, force=True)
+
+    @pytest.mark.parametrize("limits", [False, True], ids=["w3", "w5"])
+    async def test_cancelled_dispatch_does_not_hold_model_for_unsent_frame(
+        self,
+        sum_model_settings,
+        limits,
+    ):
+        from mlserver.parallel.zmq import create_endpoint
+
+        with tempfile.TemporaryDirectory(prefix="mls-unsent-") as directory:
+            path = Path(directory)
+            responses = get_context("spawn").Queue()
+            setattr(responses, "_zmq_reply_endpoint", create_endpoint(path, "r"))
+            worker = Mock(
+                spec=Worker, pid=42, _zmq_request_endpoint=create_endpoint(path, "q")
+            )
+            dispatcher = Dispatcher({worker.pid: worker}, responses)
+            registry = MultiModelRegistry(
+                model_initialiser=lambda settings: ParallelModel(
+                    MLModel(settings), dispatcher
+                )
+            )
+            capacity = InferenceCapacity(1, 1024, 1024) if limits else None
+            registry._admission.capacity = capacity
+            model = caller = None
+
+            async def infer():
+                input_scope = (
+                    capacity.input() if capacity is not None else nullcontext()
+                )
+                with (
+                    input_scope as reservation,
+                    bind_input(reservation),
+                    registry._admission.accept(model, model.name),
+                ):
+                    await model.predict(InferenceRequest(inputs=[]))
+
             try:
-                dispatcher.on_worker_stop(worker, -1)
-                await dispatcher.stop()
+                dispatcher.start()
+                transport = dispatcher._transport
+                assert transport is not None
+                model = await registry.load(sum_model_settings)
+                caller = asyncio.create_task(infer())
+                await asyncio.wait_for(
+                    wait_until(lambda: bool(transport._pending_sends)), 5
+                )
+                assert dispatcher._executions
+                if capacity is not None:
+                    assert capacity.snapshot() == (1024, 0, 1, 0)
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(caller, 5)
+                await asyncio.wait_for(registry.unload(model.name), 5)
+                assert not dispatcher._executions
+                assert not transport._pending_sends
+                if capacity is not None:
+                    assert capacity.snapshot() == (0, 0, 1, 1)
             finally:
-                responses.close()
-                await asyncio.to_thread(responses.join_thread)
-                if await registry.get_models():
-                    await registry.unload(sum_model_settings.name)
+                if caller is not None:
+                    caller.cancel()
+                    await asyncio.gather(caller, return_exceptions=True)
+                try:
+                    dispatcher.on_worker_stop(worker, -1)
+                    await dispatcher.stop()
+                finally:
+                    responses.close()
+                    await asyncio.to_thread(responses.join_thread)
+                    if await registry.get_models():
+                        await registry.unload(sum_model_settings.name)
 
 
 @pytest.mark.parametrize("transport", ["queue", "zmq"])

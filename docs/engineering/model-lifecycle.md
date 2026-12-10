@@ -196,6 +196,9 @@ readiness only after successful initialization. Abandoned candidates cannot ente
 replay merely because a worker restarts. A stopped worker is revoked from routing
 and transport sends, including sends queued from a foreign event loop. Confirmed
 process exit and successful parent queue/feeder retirement are separate events.
+Worker selection, readiness publication, and routing withdrawal share the same
+bookkeeping lock. Shutdown or recovery therefore cannot remove a routing entry
+between a foreign caller selecting its PID and obtaining its Worker instance.
 
 Worker-stop and replay rollback transfer retirement ownership before transport
 revocation. A socket-close error still permits response failure notification,

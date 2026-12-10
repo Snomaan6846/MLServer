@@ -4,7 +4,12 @@ import asyncio
 import json
 import multiprocessing
 import os
+import threading
 from collections.abc import Iterator
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Event
 from pathlib import Path
 
 import onnx
@@ -19,6 +24,152 @@ from mlserver.types import InferenceRequest
 from mlserver_onnx import OnnxModel
 
 from .test_execution_profile import _record_first_prediction
+
+
+async def _kill_between_response_writes(worker: BaseProcess, responses: Queue) -> None:
+    # A received reply does not prove that its sender's feeder has released
+    # the shared queue lock. This test checks session replication, so kill at
+    # a write boundary instead of poisoning the queue needed for replay.
+    writer_lock = getattr(responses, "_wlock")
+    acquired = False
+    try:
+        if writer_lock is not None:
+            async with asyncio.timeout(10):
+                while not acquired:
+                    acquired = writer_lock.acquire(False)
+                    if not acquired:
+                        await asyncio.sleep(0.01)
+        worker.kill()
+        # Keep the lock until exit is confirmed, with no cancellation point
+        # between kill and release. The bounded sentinel wait does not reap
+        # the child: the registry must receive its exit status via SIGCHLD.
+        assert wait([worker.sentinel], timeout=10), "Killed worker did not exit"
+    finally:
+        if acquired:
+            writer_lock.release()
+
+
+def _send_while_holding_writer(
+    responses: Queue, release_writer: Event, finish: Connection
+) -> None:
+    send_bytes = getattr(responses, "_send_bytes")
+
+    def send(data: bytes) -> None:
+        send_bytes(data)
+        if not release_writer.wait(10):
+            raise RuntimeError("Test did not release the response writer")
+
+    setattr(responses, "_send_bytes", send)
+    responses.put("reply")
+    if not finish.poll(20):
+        raise RuntimeError("Test did not stop the response writer")
+    finish.recv()
+    responses.close()
+    responses.join_thread()
+
+
+async def test_worker_kill_waits_for_response_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Purpose: Receiving a complete queue reply must not be mistaken for the
+    # sender's feeder having released its shared write lock.
+    # Expect: The replication test's kill waits for that lock, confirms child
+    # exit without stealing waitpid from the registry, and leaves the queue
+    # usable by a replacement writer.
+    # Method: A real spawned process sends a reply and event-holds its feeder
+    # inside the write critical section. Observe the parent's lock attempt;
+    # guard kill so the old unsafe ordering fails without poisoning the queue.
+    context = multiprocessing.get_context("spawn")
+    responses = context.Queue()
+    writer_lock = getattr(responses, "_wlock")
+    if writer_lock is None:
+        responses.close()
+        pytest.skip("Windows queue writes do not use a shared writer lock")
+    release_writer = context.Event()
+    # A killed waiter can corrupt a multiprocessing.Event's notification
+    # counters too. Its main thread waits on a pipe instead of a shared lock.
+    finish_reader, finish_writer = context.Pipe(duplex=False)
+    worker = context.Process(
+        target=_send_while_holding_writer,
+        args=(responses, release_writer, finish_reader),
+    )
+    replacement = None
+    killer = observed = None
+    entered = asyncio.Event()
+    acquired = threading.Event()
+    loop = asyncio.get_running_loop()
+    kill = worker.kill
+
+    class ObservedLock:
+        def acquire(self, block: bool = True, timeout: float | None = None) -> bool:
+            loop.call_soon_threadsafe(entered.set)
+            result = writer_lock.acquire(block, timeout)
+            if result:
+                acquired.set()
+            return result
+
+        def release(self) -> None:
+            writer_lock.release()
+
+    def checked_kill() -> None:
+        assert acquired.is_set(), "Worker killed before its response writer quiesced"
+        kill()
+
+    try:
+        worker.start()
+        assert await asyncio.to_thread(responses.get, True, 5) == "reply"
+        monkeypatch.setattr(responses, "_wlock", ObservedLock())
+        monkeypatch.setattr(worker, "kill", checked_kill)
+        killer = asyncio.create_task(_kill_between_response_writes(worker, responses))
+        observed = asyncio.create_task(entered.wait())
+        done, _ = await asyncio.wait(
+            (killer, observed), timeout=5, return_when=asyncio.FIRST_COMPLETED
+        )
+        assert done, "Kill did not reach either synchronization boundary"
+        if killer.done():
+            await killer
+        assert entered.is_set() and not acquired.is_set()
+        assert not wait([worker.sentinel], timeout=0)
+        release_writer.set()
+        await asyncio.wait_for(killer, 5)
+        assert wait([worker.sentinel], timeout=0)
+
+        # The replacement must be able to use the same shared queue lock.
+        monkeypatch.setattr(responses, "_wlock", writer_lock)
+        replacement = context.Process(
+            target=_send_while_holding_writer,
+            args=(responses, release_writer, finish_reader),
+        )
+        replacement.start()
+        assert await asyncio.to_thread(responses.get, True, 5) == "reply"
+    finally:
+        release_writer.set()
+        finish_writer.send(None)
+        monkeypatch.setattr(responses, "_wlock", writer_lock)
+        if observed is not None:
+            observed.cancel()
+            await asyncio.gather(observed, return_exceptions=True)
+        if killer is not None:
+            await asyncio.gather(killer, return_exceptions=True)
+        for child in (worker, replacement):
+            if child is None:
+                continue
+            if child.pid is None:
+                child.close()
+                continue
+            await asyncio.to_thread(child.join, 5)
+            if child.is_alive():
+                if child is worker:
+                    kill()
+                else:
+                    child.kill()
+                await asyncio.to_thread(child.join, 5)
+            assert not child.is_alive()
+            child.close()
+        responses.close()
+        responses.join_thread()
+        finish_reader.close()
+        finish_writer.close()
 
 
 @pytest.fixture
@@ -182,7 +333,7 @@ async def test_model_sessions_follow_pool_worker_count(
             key = "w6-a" if grouped else None
             pool = pools[key]
             killed = next(iter(before[key]))
-            pool._workers[killed].kill()
+            await _kill_between_response_writes(pool._workers[killed], pool._responses)
             while True:
                 after = inventory()
                 ready = set(pool._dispatcher._ready_workers)

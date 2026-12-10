@@ -358,6 +358,29 @@ class Settings(BaseSettings):
     Model-control messages retain multiprocessing queues in either mode.
     """
 
+    inference_max_outstanding_per_pool: int | None = Field(default=None, gt=0)
+    """Maximum outstanding logical inference requests per pool, or disabled."""
+
+    inference_input_budget_bytes: int | None = Field(default=None, gt=0)
+    """Server-wide budget for reserved inference input bytes, or disabled."""
+
+    inference_max_input_bytes: int | None = Field(default=None, gt=0)
+    """Input reservation per REST request or gRPC call, or disabled."""
+
+    @model_validator(mode="after")
+    def _validate_inference_input_budget(self) -> "Settings":
+        budget, limit = (
+            self.inference_input_budget_bytes,
+            self.inference_max_input_bytes,
+        )
+        if (budget is None) != (limit is None):
+            raise ValueError("Set both inference input byte limits together")
+        if budget is not None and limit is not None and limit > budget:
+            raise ValueError(
+                "The inference input reservation exceeds the server budget"
+            )
+        return self
+
     parallel_workers_timeout: int = 5
     """Grace timeout to wait until the workers shut down when stopping MLServer."""
 

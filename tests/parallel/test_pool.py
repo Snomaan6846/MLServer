@@ -592,7 +592,8 @@ async def test_cancelled_load_observes_late_dispatch_failure(
         finally:
             dispatch_finished.set()
 
-    dispatcher = Mock()
+    # Recovery now captures its routing snapshot through the dispatcher API.
+    dispatcher = Mock(pause_routing=Mock(return_value={}))
     dispatcher.dispatch_update = controlled_dispatch
     dispatcher._ready_workers = {}
     dispatcher._reset_round_robin = Mock()
@@ -662,6 +663,7 @@ async def test_worker_deadline_transfers_aggregate_deferred_observation(
     )
     dispatcher = Mock(
         _ready_workers={},
+        pause_routing=Mock(return_value={}),
         dispatch_update=mocker.AsyncMock(
             side_effect=[
                 DispatchUpdateSettlement(
@@ -705,7 +707,7 @@ async def test_task_group_preserves_deferred_load_observation(
         TimeoutError(), deadline_expired=True, settlement_pending=True
     )
     callbacks = []
-    dispatcher = Mock(_ready_workers={})
+    dispatcher = Mock(_ready_workers={}, pause_routing=Mock(return_value={}))
     dispatcher.register_load_settlement.side_effect = (
         lambda key, callback: callbacks.append(callback)
     )

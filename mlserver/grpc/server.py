@@ -8,7 +8,11 @@ from ..tracing import get_tracer_provider
 
 from .servicers import InferenceServicer
 from .dataplane_pb2_grpc import add_GRPCInferenceServiceServicer_to_server
-from .interceptors import LoggingInterceptor, PromServerInterceptor
+from .interceptors import (
+    InferenceInputInterceptor,
+    LoggingInterceptor,
+    PromServerInterceptor,
+)
 from .logging import logger
 
 from opentelemetry.instrumentation.grpc import aio_server_interceptor, filters
@@ -67,6 +71,9 @@ class GRPCServer:
                     tracer_provider=tracer_provider, filter_=excluded_urls
                 )
             )
+
+        if self._settings.inference_input_budget_bytes is not None:
+            self._interceptors.append(InferenceInputInterceptor(self._data_plane))
 
         self._server = aio.server(
             ThreadPoolExecutor(max_workers=DefaultGrpcWorkers),

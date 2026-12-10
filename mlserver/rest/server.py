@@ -10,6 +10,7 @@ from weakref import ref
 
 import anyio
 import uvicorn
+from fastapi import HTTPException
 from fastapi.routing import APIRoute
 from starlette.concurrency import iterate_in_threadpool
 from starlette.responses import StreamingResponse
@@ -18,6 +19,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ..settings import Settings
 from ..handlers import DataPlane, ModelRepositoryHandlers, get_custom_handlers
 from ..model import MLModel
+from ..errors import InferencePayloadTooLarge
+from ..inference_capacity import bind_input
 from ..inference_lifetime import (
     _StreamLifetime,
     inference_cleanup,
@@ -341,7 +344,35 @@ class RESTServer:
 
         return tracked
 
+    def _limit_inference_input(self, app: ASGIApp) -> ASGIApp:
+        async def limited(scope: Scope, receive: Receive, send: Send) -> None:
+            with self._data_plane.reserve_input() as reservation, bind_input(
+                reservation
+            ):
+                if reservation is None:
+                    await app(scope, receive, send)
+                    return
+
+                async def bounded_receive() -> Message:
+                    message = await receive()
+                    if message["type"] == "http.request":
+                        try:
+                            reservation.receive(len(message.get("body", b"")))
+                        except InferencePayloadTooLarge as error:
+                            # FastAPI's request body parser preserves HTTPException.
+                            raise HTTPException(
+                                error.status_code, str(error)
+                            ) from error
+                    return message
+
+                await app(scope, bounded_receive, send)
+
+        return limited
+
     def _track_inference_response(self, app: ASGIApp) -> ASGIApp:
+        if self._settings.inference_input_budget_bytes is not None:
+            app = self._limit_inference_input(app)
+
         async def tracked(scope: Scope, receive: Receive, send: Send) -> None:
             waiter = asyncio.current_task()
             assert waiter is not None
