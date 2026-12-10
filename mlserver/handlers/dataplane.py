@@ -1,15 +1,27 @@
-from contextlib import asynccontextmanager, contextmanager
+import asyncio
+from contextlib import (
+    AbstractContextManager,
+    aclosing,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass
 from time import perf_counter
+from typing import cast
 import numpy as np
 from prometheus_client import (
     Counter,
     Summary,
 )
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
 from ..model import MLModel
-from ..errors import ModelNotReady
+from ..inference_lifetime import (
+    _StreamLifetime,
+    inference_cleanup,
+    own_inference_task,
+)
 from ..context import model_context
 from ..settings import Settings
 from ..registry import MultiModelRegistry
@@ -48,10 +60,12 @@ class DataPlane:
         model_registry: MultiModelRegistry,
         *,
         inference_metrics: bool = True,
+        track_inference: bool = True,
     ):
         self._settings = settings
         self._model_registry = model_registry
         self._inference_metrics_enabled = inference_metrics
+        self._track_inference = track_inference
         self._startup_complete = False
         self._inference_middleware = InferenceMiddlewares(
             CloudEventsMiddleware(settings)
@@ -109,11 +123,13 @@ class DataPlane:
         taken into account.
         """
         # Return false if startup has not completed
-        if not self._startup_complete:
+        if not self._startup_complete or self._model_registry._admission.closed:
             return False
 
         # Fetch models from the registry
         models = list(await self._model_registry.get_models())
+        if self._model_registry._admission.closed:
+            return False
 
         # Apply empty readiness mode based on setting
         if not models:
@@ -122,7 +138,7 @@ class DataPlane:
         # Apply strict or lenient readiness mode based on setting
         if self._settings.strict_readiness:
             # Strict mode (V2 protocol compliant): ALL models must be ready
-            return all(model._is_serving for model in models)
+            return all(self._model_is_available(model) for model in models)
         else:
             # Lenient mode: model state is ignored so that a model that is still
             # loading doesn't block traffic to any other loaded models or new
@@ -131,7 +147,12 @@ class DataPlane:
 
     async def model_ready(self, name: str, version: str | None = None) -> bool:
         model = await self._model_registry.get_model(name, version)
-        return model._is_serving
+        return self._model_is_available(model)
+
+    def _model_is_available(self, model: MLModel) -> bool:
+        return model._is_serving and not self._model_registry._admission.is_draining(
+            model
+        )
 
     async def metadata(self) -> MetadataServerResponse:
         # Built-in extensions that are always available
@@ -186,36 +207,92 @@ class DataPlane:
         version: str | None = None,
     ) -> InferenceResponse:
         async with self._infer_contextmanager(name, version) as model:
-            payload = self._prepare_payload(payload, model)
+            return await self._predict(payload, model)
 
-            prediction = await model.predict(payload)
-
-            # Ensure ID matches
-            prediction.id = payload.id
-            self._inference_middleware.response_middleware(prediction, model.settings)
-            return prediction
+    async def _predict(
+        self, payload: InferenceRequest, model: MLModel
+    ) -> InferenceResponse:
+        payload = self._prepare_payload(payload, model)
+        prediction = await model.predict(payload)
+        prediction.id = payload.id
+        self._inference_middleware.response_middleware(prediction, model.settings)
+        return prediction
 
     async def infer_stream(
         self,
         payloads: AsyncIterator[InferenceRequest],
         name: str,
         version: str | None = None,
-    ) -> AsyncIterator[InferenceResponse]:
+    ) -> AsyncGenerator[InferenceResponse, None]:
 
         async with self._infer_contextmanager(name, version) as model:
-            # we need to get the first payload to get the ID
-            async for payload in payloads:
-                break
+            async with aclosing(self._predict_stream(payloads, model)) as stream:
+                async for prediction in stream:
+                    yield prediction
 
-            payloads_decorated = self._prepare_payloads_generator(
-                payload, payloads, model
-            )
-            async for prediction in model.predict_stream(payloads_decorated):
-                prediction.id = payload.id  # Ensure ID matches
-                self._inference_middleware.response_middleware(
-                    prediction, model.settings
-                )
-                yield prediction
+    async def _predict_stream(
+        self, payloads: AsyncIterator[InferenceRequest], model: MLModel
+    ) -> AsyncGenerator[InferenceResponse, None]:
+        try:
+            payload = await anext(payloads)
+        except StopAsyncIteration:
+            return
+
+        payloads_decorated = self._prepare_payloads_generator(payload, payloads, model)
+        pull = asyncio.Event()
+        ended = object()
+        replies: asyncio.Queue[object] = asyncio.Queue()
+        lifetime = _StreamLifetime()
+
+        async def drive_stream() -> None:
+            # A generator can hold a task-local timeout or cancellation scope
+            # across yields. Advance and close it in the same task.
+            stream = aiter(model.predict_stream(payloads_decorated))
+            with lifetime.activate():
+                try:
+                    while True:
+                        await pull.wait()
+                        pull.clear()
+                        try:
+                            prediction = await anext(stream)
+                        except StopAsyncIteration:
+                            return
+                        replies.put_nowait(prediction)
+                finally:
+                    with inference_cleanup():
+                        try:
+                            close = getattr(stream, "aclose", None)
+                            if close is not None:
+                                await close()
+                        finally:
+                            await payloads_decorated.aclose()
+
+        driver = asyncio.create_task(drive_stream())
+        own_inference_task(driver)
+        # Wake the consumer on every terminal outcome, after any published chunk.
+        driver.add_done_callback(lambda _: replies.put_nowait(ended))
+        try:
+            while not driver.done():
+                pull.set()
+                item = await replies.get()
+                if item is not ended:
+                    prediction = cast(InferenceResponse, item)
+                    prediction.id = payload.id  # Ensure ID matches
+                    self._inference_middleware.response_middleware(
+                        prediction, model.settings
+                    )
+                    yield prediction
+            await driver
+        finally:
+            if not driver.done():
+                # Interrupt response production, but let explicit iterator
+                # cleanup finish under the driver's existing inference owner.
+                lifetime.cancel(driver)
+                try:
+                    await asyncio.shield(driver)
+                except asyncio.CancelledError:
+                    if not driver.cancelled():
+                        raise
 
     @staticmethod
     def _has_array_inputs(payload: InferenceRequest) -> bool:
@@ -255,7 +332,7 @@ class DataPlane:
         first_payload: InferenceRequest,
         subsequent_payloads: AsyncIterator[InferenceRequest],
         model: MLModel,
-    ) -> AsyncIterator[InferenceRequest]:
+    ) -> AsyncGenerator[InferenceRequest, None]:
         # yield the first payload after preparing it
         first_payload = self._prepare_payload(first_payload, model)
         yield first_payload
@@ -315,8 +392,13 @@ class DataPlane:
     ) -> AsyncIterator[MLModel]:
         with self._infer_metrics(name, version):
             model = await self._model_registry.get_model(name, version)
-            if not model.ready:
-                raise ModelNotReady(name, version)
-
-            with model_context(model.settings):
+            admission = self._model_registry._admission
+            use: AbstractContextManager[MLModel]
+            if self._track_inference:
+                use = admission.accept(model, name, version)
+            else:
+                # Worker-side REST processes a request the frontend owns.
+                admission.check(model, name, version)
+                use = nullcontext(model)
+            with use, model_context(model.settings):
                 yield model

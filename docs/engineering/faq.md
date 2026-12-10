@@ -77,7 +77,15 @@ curl -X POST http://localhost:8080/v2/repository/models/my-model/load
 curl -X POST http://localhost:8080/v2/repository/models/my-model/unload
 ```
 
-Reloading an already-loaded version prepares a replacement while the current instance remains selected. A failed preparation leaves the current instance in place. If every worker in its pool loses serving eligibility during recovery, the model can temporarily report unavailable even though its lifecycle flag still says loaded.
+Reloading an already-loaded version closes new inference admissions for that
+instance and drains accepted requests before preparing its replacement. The
+current instance remains selected until publication. A drain timeout or failed
+preparation leaves it in place, and serving resumes where its state is confirmed
+safe. A worker-backed replacement accepts new inference after its pool confirms
+the switch on the workers. If every worker in its pool loses serving eligibility
+during recovery, the model can temporarily report unavailable even though its
+lifecycle flag still says loaded. See the
+[inference draining policy](api.md#draining-inference-during-model-changes-and-shutdown).
 
 ---
 

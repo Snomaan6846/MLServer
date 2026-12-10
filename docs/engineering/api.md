@@ -242,6 +242,8 @@ MLServer-specific `include_registry_models` extension:
 
 The schema allows `UNKNOWN`, `READY`, `UNAVAILABLE`, `LOADING`, and `UNLOADING`.
 The current index implementation emits `READY`, `UNAVAILABLE`, and `LOADING`.
+An instance draining for replacement or unload reports `UNAVAILABLE` with
+the reason “Model is draining.”
 
 Each index row describes the exact repository name and version on this replica.
 An unversioned row can be unavailable while versionless inference still succeeds
@@ -384,6 +386,73 @@ All frames in a stream share the same `id` (set from the first request payload).
 
 ## Error Handling
 
+### Draining inference during model changes and shutdown
+
+When a model is replaced or unloaded, the replica closes admissions for the
+affected instance, including versionless requests that resolve to it. Requests
+already accepted stay associated with the instance they selected, including
+work still queued for execution. Other ready models and versions can continue
+serving. A strict server readiness probe reports unready while a registered
+model is draining. A lenient probe continues to follow the configured catalog
+policy. The per-model readiness probe reports the affected instance as unready.
+
+`model_operation_timeout` provides one deadline for drain and mutation after
+the operation acquires its top-level lock. If the deadline expires during the
+drain, the model change fails, the busy instance stays loaded, and admissions
+resume when the old instance is safe to serve. A failed change during drain
+does not take effect later. MLServer does not replay accepted inference on
+a replacement instance.
+
+On server shutdown, admissions close for all models. Accepted requests share
+one drain window set by `shutdown_drain_timeout` (default 60 seconds),
+independently of `model_operation_timeout`. At expiry the server ends response
+waits for admitted REST inference and proceeds with transport and worker
+shutdown. After transports and workers stop, retained inference and iterator
+cleanup receive a separate `shutdown_cleanup_timeout` window (default 60
+seconds). `start()` keeps the CLI event loop alive for this phase. Resource
+shutdown errors or expiry of this window fail shutdown; they are not reported
+as successful completion. This timeout bounds the server's cleanup wait, not
+CLI or process termination. `asyncio.run()` still cancels and joins pending tasks
+on exit; finalizers that defer cancellation can keep the CLI alive beyond the
+timeout.
+An unfinished startup model load does not extend the inference drain
+window. Requests still uploading their bodies and other REST requests
+follow the transport's usual graceful shutdown policy. When a streaming client
+disconnects, MLServer cancels the generator's async wait and keeps the model
+through explicit iterator close. Async generators can also enter `finally`
+during normal iteration; MLServer cannot distinguish that code from generation.
+Declare an awaited finalizer in either a model stream or a custom REST async
+iterator with `inference_cleanup()` so cancellation leaves it running in the
+same task:
+
+```python
+from mlserver.inference_lifetime import inference_cleanup
+
+async def responses():
+    try:
+        async for response in generate():
+            yield response
+    finally:
+        with inference_cleanup():
+            await release_model_resources()
+```
+
+Keep generation and yields outside the cleanup scope. Plain, unmarked code
+awaited during iteration remains cancellable, including an unmarked `finally`.
+`finish_inference(cleanup())` can instead retain a separate cleanup coroutine
+when it does not need the iterator's task-local context.
+Cancellation also reaches cooperative in-process unary
+predictions and model-registered custom handlers. Model-registered routes
+follow the same admission and draining rules, including routes installed
+before a load hook wraps the model. Those routes drain with the published
+instance. A worker-backed replacement accepts inference once its pool confirms
+the switch on the workers. A synchronous custom endpoint and
+threaded work started by the REST framework retain the instance until the thread
+returns. A runtime's readiness flag takes effect after registry preparation
+succeeds. Work with a separate execution
+owner retains the model until it settles or has a confirmed terminal worker
+outcome such as worker exit.
+
 ### REST Errors
 
 Errors return appropriate HTTP status codes with a JSON body:
@@ -400,6 +469,7 @@ Errors return appropriate HTTP status codes with a JSON body:
 | `ModelNotReady` | 400 |
 | `InferenceError` | 400 |
 | `InvalidModelURI` or `ModelLoadError` | 422 |
+| `ModelDraining` | 503 |
 | `NoWorkersAvailable` | 503 |
 | Server error | 500 |
 
@@ -413,6 +483,7 @@ MLServer errors are mapped to gRPC status codes:
 | 404 (`ModelNotFound`) | `NOT_FOUND` |
 | 422 (for example, `ModelLoadError`) | `FAILED_PRECONDITION` |
 | 500 (`ModelUnloadError`) | `INTERNAL` |
+| 503 (`ModelDraining`) | `UNAVAILABLE` |
 | 503 (`NoWorkersAvailable`) | `UNKNOWN` |
 
 Unexpected exceptions use gRPC `INTERNAL`.
@@ -486,6 +557,9 @@ class MyModel(MLModel):
 | `metrics_endpoint` | string | `/metrics` | Prometheus scrape path (null to disable) |
 | `parallel_workers` | int | `1` | Worker processes per pool. Zero disables parallel inference. Negative server values are rejected. |
 | `parallel_workers_timeout` | int | `5` | Worker shutdown grace timeout (seconds) |
+| `model_operation_timeout` | float | `60` | Deadline for an accepted model lifecycle operation, including its inference drain (seconds) |
+| `shutdown_drain_timeout` | float | `60` | Time for accepted inference across all models to drain before transport and worker shutdown (seconds) |
+| `shutdown_cleanup_timeout` | float | `60` | Server wait for retained inference and iterator cleanup after transports and workers stop; expiry fails shutdown, but does not bound process exit (seconds) |
 | `model_repository_root` | string | `.` | Path to model repository |
 | `load_models_at_startup` | bool | `true` | Auto-load models on start |
 | `strict_readiness` | bool | `true` | If true, all models in the registry must be ready. If false, model readiness is ignored after startup; an empty registry follows `empty_registry_readiness` |

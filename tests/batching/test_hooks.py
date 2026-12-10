@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from types import MethodType
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -22,6 +22,43 @@ async def test_batching_predict(
     assert response is not None
     assert isinstance(response, InferenceResponse)
     assert len(response.outputs) == 1
+
+
+async def test_cancelled_request_is_removed_before_batch_dispatch(
+    sum_model, inference_request, data_plane, monkeypatch
+):
+    sum_model.settings.max_batch_size = 2
+    sum_model.settings.max_batch_time = 5
+    await load_batching(sum_model)
+    batcher = AdaptiveBatcher.get_batcher(sum_model)
+    assert batcher is not None
+    gather_waiting, finish_gather = asyncio.Event(), asyncio.Event()
+    get_request = batcher._get_request
+    predict = AsyncMock(wraps=batcher._predict_fn)
+
+    async def wait_for_batch_input(timeout):
+        if not batcher._requests.empty():
+            return await get_request(timeout)
+        gather_waiting.set()
+        await finish_gather.wait()
+        raise TimeoutError
+
+    monkeypatch.setattr(batcher, "_get_request", wait_for_batch_input)
+    monkeypatch.setattr(batcher, "_predict_fn", predict)
+    client = asyncio.create_task(data_plane.infer(inference_request, sum_model.name))
+    try:
+        await asyncio.wait_for(gather_waiting.wait(), 5)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+        finish_gather.set()
+        await asyncio.wait_for(batcher._batching_task, 5)
+        predict.assert_not_awaited()
+    finally:
+        finish_gather.set()
+        client.cancel()
+        await asyncio.gather(client, return_exceptions=True)
+        await unload_batching(sum_model)
 
 
 async def test_batching_predict_stream(
@@ -44,8 +81,13 @@ async def test_batching_predict_stream(
     assert "not supported for inference streaming" in caplog.records[0].message
 
 
+@pytest.mark.parametrize("via_data_plane", [False, True])
 async def test_batching_default_predict_stream_bypasses_batcher(
-    text_model: MLModel, generate_request: InferenceRequest, mocker
+    text_model: MLModel,
+    generate_request: InferenceRequest,
+    mocker,
+    data_plane,
+    via_data_plane,
 ):
     text_model.settings.max_batch_size = 10
     text_model.settings.max_batch_time = 0.4
@@ -62,7 +104,12 @@ async def test_batching_default_predict_stream_bypasses_batcher(
     async def get_stream_request(request):
         yield request
 
-    stream = text_model.predict_stream(get_stream_request(generate_request))
+    requests = get_stream_request(generate_request)
+    stream = (
+        data_plane.infer_stream(requests, text_model.name)
+        if via_data_plane
+        else text_model.predict_stream(requests)
+    )
     try:
         response = await anext(stream)
 

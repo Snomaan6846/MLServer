@@ -15,6 +15,7 @@ from typing import Any
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
+from queue import Full
 
 from ..registry import (
     MultiModelRegistry,
@@ -112,9 +113,20 @@ class Worker(Process):
         if len(self._queues) == 1:
             self._queues.append(Queue())
         self._requests, self._model_updates = self._queues
+        setattr(self._requests, "_on_queue_feeder_error", self._request_feeder_error)
         for queue in self._queues:
             _serialize_connection_close(getattr(queue, "_reader"))
             setattr(queue, "_ignore_epipe", True)
+
+    def _request_feeder_error(self, error: Exception, item: object) -> None:
+        # The feeder replaces the object with serialized bytes before writing.
+        # Only an original message proves non-delivery.
+        if isinstance(item, ModelRequestMessage):
+            self._responses.put(
+                ModelResponseMessage(id=item.id, exception=WorkerError(error))
+            )
+        else:
+            logger.error("Worker request queue write failed", exc_info=error)
 
     def start(self) -> None:
         self._prepare_queues()
@@ -180,6 +192,9 @@ class Worker(Process):
 
     async def coro_run(self):
         self.__inner_init__()
+        # The response feeder runs in this child. A response which cannot be
+        # serialized never reaches the frontend to settle its execution.
+        setattr(self._responses, "_on_queue_feeder_error", self._response_feeder_error)
         if self._zmq_request_endpoint is None:
             await self._run_control()
             return
@@ -310,6 +325,18 @@ class Worker(Process):
         response_message = process_task.result()
         self._responses.put(response_message)
 
+    def _response_feeder_error(self, error: Exception, item: object) -> None:
+        if isinstance(item, ModelResponseMessage):
+            logger.error("Could not serialize worker response", exc_info=error)
+            self._responses.put(
+                ModelResponseMessage(
+                    id=item.id,
+                    exception=WorkerError(RuntimeError("Could not serialize response")),
+                )
+            )
+        else:
+            logger.error("Worker response queue write failed", exc_info=error)
+
     async def _process_model_update(
         self, update: ModelUpdateMessage
     ) -> ModelResponseMessage:
@@ -382,12 +409,32 @@ class Worker(Process):
             )
             return ModelResponseMessage(id=update.id, exception=worker_error)
 
-    def send_request(self, request_message: ModelRequestMessage):
+    def send_request(
+        self,
+        request_message: ModelRequestMessage,
+        *,
+        on_non_delivery: Callable[[], None] | None = None,
+    ):
         """
         Send an inference request message to the worker.
         Note that this method should be both multiprocess- and thread-safe.
         """
-        self._requests.put(request_message)
+        try:
+            self._requests.put(request_message)
+        except Exception as error:
+            # Queue.put rejects closed/full queues before appending. A feeder
+            # that never started cannot have delivered the request either.
+            feeder = getattr(self._requests, "_thread", None)
+            if on_non_delivery is not None and (
+                isinstance(error, Full)
+                or (
+                    isinstance(error, ValueError) and getattr(self._requests, "_closed")
+                )
+                or feeder is None
+                or feeder.ident is None
+            ):
+                on_non_delivery()
+            raise
 
     def send_update(self, model_update: ModelUpdateMessage):
         """

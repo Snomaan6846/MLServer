@@ -1,13 +1,573 @@
 """Lifecycle regressions use existing trusted runtimes and controlled barriers."""
 
 import asyncio
+from contextlib import aclosing
+from threading import Event
 
+import anyio
 import pytest
 
-from mlserver.errors import ModelLoadError, ModelNotFound
+from mlserver import Settings
+from mlserver.batching import load_batching, unload_batching
+from mlserver.errors import ModelDraining, ModelLoadError, ModelNotFound, ModelNotReady
+from mlserver.handlers import DataPlane
+from mlserver.inference_lifetime import finish_inference
 from mlserver.registry import MultiModelRegistry
+from mlserver.types import InferenceResponse
 from tests.fixtures import SumModel
 from tests.utils import wait_for_event_or_task
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+@pytest.mark.parametrize("replace", [False, True], ids=["unload", "replace"])
+async def test_model_change_waits_for_accepted_inference(
+    sum_model_settings, inference_request, monkeypatch, replace
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    unloaded = asyncio.Event()
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+
+    async def predict(payload):
+        entered.set()
+        await release.wait()
+        assert not unloaded.is_set()
+        return InferenceResponse(model_name=model.name, outputs=[])
+
+    async def unload():
+        unloaded.set()
+        return True
+
+    monkeypatch.setattr(model, "predict", predict)
+    monkeypatch.setattr(model, "unload", unload)
+    prediction = asyncio.create_task(data_plane.infer(inference_request, model.name))
+    mutation = None
+    try:
+        await wait_for_event_or_task(entered, prediction)
+        change = (
+            registry.load(sum_model_settings)
+            if replace
+            else registry.unload(model.name)
+        )
+        mutation = asyncio.create_task(change)
+        async with asyncio.timeout(5):
+            while not registry._admission.is_draining(model):
+                await asyncio.sleep(0)
+        with pytest.raises(ModelDraining):
+            await data_plane.infer(inference_request, model.name, model.version)
+        with pytest.raises(ModelDraining):
+            await data_plane.infer(inference_request, model.name)
+        assert not mutation.done()
+        assert not unloaded.is_set()
+        release.set()
+        response = await asyncio.wait_for(prediction, 5)
+        assert response.model_name == model.name
+        assert response.outputs == []
+        replacement = await asyncio.wait_for(mutation, 5)
+        assert unloaded.is_set()
+        if replace:
+            assert replacement is not model
+            assert replacement.version == model.version
+            response = await data_plane.infer(inference_request, model.name)
+            assert response.outputs
+    finally:
+        release.set()
+        tasks = [prediction]
+        if mutation is not None:
+            tasks.append(mutation)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if await registry.get_models():
+            await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+@pytest.mark.parametrize("replace", [False, True], ids=["unload", "replace"])
+async def test_drain_timeout_leaves_cancelled_clients_execution_owned(
+    sum_model_settings, inference_request, monkeypatch, replace
+):
+    entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    other_settings = sum_model_settings.model_copy(update={"name": "other-model"})
+    other = await registry.load(other_settings)
+    data_plane = DataPlane(
+        Settings(parallel_workers=0, strict_readiness=False), registry
+    )
+    data_plane.startup_complete()
+    predict = model.predict
+
+    async def work(payload):
+        entered.set()
+        await release.wait()
+        completed.set()
+        return await predict(payload)
+
+    async def delayed(payload):
+        return await finish_inference(work(payload))
+
+    monkeypatch.setattr(model, "predict", delayed)
+    client = asyncio.create_task(data_plane.infer(inference_request, model.name))
+    try:
+        await wait_for_event_or_task(entered, client)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+        registry._model_operation_timeout = 0.05
+        change = (
+            registry.load(sum_model_settings)
+            if replace
+            else registry.unload(model.name)
+        )
+        with pytest.raises(TimeoutError):
+            await change
+        assert not completed.is_set()
+        assert await registry.get_model(model.name) is model
+        assert await data_plane.model_ready(model.name)
+        assert await data_plane.ready()
+        reply = await data_plane.infer(inference_request, other.name)
+        assert reply.model_name == other.name
+        release.set()
+        async with asyncio.timeout(5):
+            while registry._admission.has_pending:
+                await asyncio.sleep(0)
+        assert completed.is_set()
+        assert await registry.get_model(model.name) is model
+        registry._model_operation_timeout = 5
+        if replace:
+            assert await registry.load(sum_model_settings) is not model
+        else:
+            await registry.unload(model.name)
+            with pytest.raises(ModelNotFound):
+                await registry.get_model(model.name)
+    finally:
+        release.set()
+        await asyncio.gather(client, return_exceptions=True)
+        registry._model_operation_timeout = 5
+        for remaining in await registry.get_models():
+            await registry.unload(remaining.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_cancelled_batch_waiter_keeps_the_model_until_batch_finishes(
+    sum_model_settings, inference_request, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+    registry = MultiModelRegistry(
+        on_model_load=[load_batching], on_model_unload=[unload_batching]
+    )
+    settings = sum_model_settings.model_copy(
+        update={"max_batch_size": 2, "max_batch_time": 0.01}
+    )
+    predict = SumModel.predict
+
+    async def delayed(model, payload):
+        entered.set()
+        await release.wait()
+        return await predict(model, payload)
+
+    monkeypatch.setattr(SumModel, "predict", delayed)
+    model = await registry.load(settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+    client = asyncio.create_task(data_plane.infer(inference_request, model.name))
+    try:
+        await wait_for_event_or_task(entered, client)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+        registry._model_operation_timeout = 0.05
+        with pytest.raises(TimeoutError):
+            await registry.unload(model.name)
+        assert await registry.get_model(model.name) is model
+    finally:
+        release.set()
+        await asyncio.gather(client, return_exceptions=True)
+        registry._model_operation_timeout = 5
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_batch_failure_before_scheduling_releases_admission(
+    sum_model_settings, inference_request, monkeypatch
+):
+    def reject(model, payload):
+        raise ValueError("rejected before scheduling")
+
+    monkeypatch.setattr(SumModel, "predict", reject)
+    registry = MultiModelRegistry(
+        on_model_load=[load_batching],
+        on_model_unload=[unload_batching],
+        model_operation_timeout=1,
+    )
+    model = await registry.load(
+        sum_model_settings.model_copy(
+            update={"max_batch_size": 2, "max_batch_time": 0.01}
+        )
+    )
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    try:
+        with pytest.raises(ValueError, match="rejected before scheduling"):
+            await plane.infer(inference_request, model.name)
+    finally:
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_stream_close_waits_for_model_cleanup(
+    sum_model_settings, inference_request, monkeypatch
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def payloads():
+        yield inference_request
+
+    async def predict_stream(requests):
+        payload = await anext(requests)
+        try:
+            yield await model.predict(payload)
+        finally:
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(model, "predict_stream", predict_stream)
+    stream = data_plane.infer_stream(payloads(), model.name)
+    mutation = None
+    try:
+        assert (await anext(stream)).outputs
+
+        async def unload():
+            await entered.wait()
+            await registry.unload(model.name)
+
+        async def unblock_cleanup():
+            try:
+                async with asyncio.timeout(5):
+                    await entered.wait()
+                    while not registry._admission.is_draining(model):
+                        await asyncio.sleep(0)
+                assert not mutation.done()
+            finally:
+                release.set()
+
+        mutation = asyncio.create_task(unload())
+        unblock = asyncio.create_task(unblock_cleanup())
+        try:
+            await stream.aclose()
+        finally:
+            release.set()
+            await unblock
+        await asyncio.wait_for(mutation, 5)
+    finally:
+        release.set()
+        await stream.aclose()
+        if mutation is not None:
+            if not mutation.done():
+                mutation.cancel()
+            await asyncio.gather(mutation, return_exceptions=True)
+        if await registry.get_models():
+            await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_stream_keeps_a_task_local_timeout_across_responses(
+    sum_model_settings, inference_request, monkeypatch
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+
+    async def payloads():
+        yield inference_request
+
+    async def stream(requests):
+        with anyio.fail_after(5):
+            response = await model.predict(await anext(requests))
+            yield response
+            yield response
+
+    monkeypatch.setattr(model, "predict_stream", stream)
+    try:
+        async with aclosing(data_plane.infer_stream(payloads(), model.name)) as stream:
+            assert [item.id async for item in stream] == [inference_request.id] * 2
+    finally:
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_cancelled_default_stream_retains_in_process_native_prediction(
+    sum_model_settings, inference_request, monkeypatch
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def native_work():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    async def predict(payload):
+        await finish_inference(asyncio.to_thread(native_work))
+        return InferenceResponse(model_name=model.name, outputs=[])
+
+    async def payloads():
+        yield inference_request
+
+    async def consume():
+        async with aclosing(data_plane.infer_stream(payloads(), model.name)) as stream:
+            await anext(stream)
+
+    monkeypatch.setattr(model, "predict", predict)
+    client = asyncio.create_task(consume())
+    try:
+        await wait_for_event_or_task(entered, client)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(client, 5)
+        registry._model_operation_timeout = 0.05
+        with pytest.raises(TimeoutError):
+            await registry.unload(model.name)
+        assert await registry.get_model(model.name) is model
+    finally:
+        release.set()
+        await asyncio.gather(client, return_exceptions=True)
+        registry._model_operation_timeout = 5
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_stream_delivers_produced_chunk_before_driver_cancellation(
+    sum_model_settings, inference_request, monkeypatch
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+
+    async def payloads():
+        yield inference_request
+
+    async def stream(requests):
+        response = await model.predict(await anext(requests))
+        task = asyncio.current_task()
+        assert task is not None
+        asyncio.get_running_loop().call_soon(task.cancel)
+        yield response
+
+    monkeypatch.setattr(model, "predict_stream", stream)
+    try:
+        async with aclosing(data_plane.infer_stream(payloads(), model.name)) as stream:
+            assert (await anext(stream)).id == inference_request.id
+            with pytest.raises(asyncio.CancelledError):
+                await anext(stream)
+    finally:
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_accepted_versionless_request_keeps_its_selected_version(
+    sum_model_settings, inference_request, monkeypatch
+):
+    # Distinct runtime instances may compare equal, even across versions.
+    class EqualModel(SumModel):
+        def __eq__(self, other):
+            return isinstance(other, EqualModel) and self.name == other.name
+
+        def __hash__(self):
+            return hash(self.name)
+
+    registry = MultiModelRegistry(model_initialiser=EqualModel)
+    v1 = sum_model_settings.model_copy(deep=True)
+    v1.parameters.version = "1"
+    v2 = v1.model_copy(deep=True)
+    v2.parameters.version = "2"
+    old = await registry.load(v1)
+    data_plane = DataPlane(Settings(parallel_workers=0), registry)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_predict = old.predict
+
+    async def predict(payload):
+        entered.set()
+        await release.wait()
+        return await original_predict(payload)
+
+    monkeypatch.setattr(old, "predict", predict)
+    accepted = asyncio.create_task(data_plane.infer(inference_request, old.name))
+    unload = None
+    try:
+        await wait_for_event_or_task(entered, accepted)
+        await registry.load(v2)
+        unload = asyncio.create_task(registry.unload_version(old.name, "1"))
+        async with asyncio.timeout(5):
+            while not registry._admission.is_draining(old):
+                await asyncio.sleep(0)
+        with pytest.raises(ModelDraining):
+            await data_plane.infer(inference_request, old.name, "1")
+        assert (
+            await data_plane.infer(inference_request, old.name)
+        ).model_version == "2"
+        release.set()
+        assert (await asyncio.wait_for(accepted, 5)).model_version == "1"
+        await asyncio.wait_for(unload, 5)
+    finally:
+        release.set()
+        pending = [task for task in (accepted, unload) if task is not None]
+        await asyncio.gather(*pending, return_exceptions=True)
+        await registry.unload(old.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_distinct_unhashable_instances_each_finish_cleanup(
+    sum_model_settings, inference_request
+):
+    cleaned = []
+
+    class EqualModel(SumModel):
+        def __eq__(self, other):
+            return isinstance(other, EqualModel) and self.name == other.name
+
+        async def unload(self):
+            cleaned.append(self.version)
+            return True
+
+    registry = MultiModelRegistry(model_initialiser=EqualModel)
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    for version in ("1", "2"):
+        settings = sum_model_settings.model_copy(deep=True)
+        settings.parameters.version = version
+        await registry.load(settings)
+    try:
+        for version in ("1", "2"):
+            reply = await plane.infer(inference_request, settings.name, version)
+            assert reply.model_version == version
+    finally:
+        await registry.unload(settings.name)
+    assert sorted(cleaned) == ["1", "2"]
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+@pytest.mark.parametrize("expire", [False, True])
+async def test_runtime_redirect_at_load_completion_drains_published_target(
+    sum_model_settings, inference_request, monkeypatch, expire
+):
+    registry = MultiModelRegistry(model_operation_timeout=0.1 if expire else 5)
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    old = await registry.load(sum_model_settings)
+    candidate = sum_model_settings.model_copy(deep=True)
+    candidate.parameters.version = "new"
+    prepared = asyncio.Event()
+
+    async def redirect(model):
+        model.settings.parameters.version = old.version
+        prepared.set()
+        return True
+
+    monkeypatch.setattr(SumModel, "load", redirect)
+    mutation = None
+    try:
+        with registry._admission.accept(old, old.name):
+            mutation = asyncio.create_task(registry.load(candidate))
+            await wait_for_event_or_task(prepared, mutation)
+            async with asyncio.timeout(3):
+                while not registry._admission.is_draining(old):
+                    if mutation.done():
+                        await mutation
+                        pytest.fail("Replacement published before target drained")
+                    await asyncio.sleep(0)
+            with pytest.raises(ModelDraining):
+                await plane.infer(inference_request, old.name, old.version)
+            assert old.ready
+            if expire:
+                with pytest.raises(TimeoutError):
+                    await mutation
+                assert await registry.get_model(old.name, old.version) is old
+                assert await plane.model_ready(old.name, old.version)
+        if not expire:
+            replacement = await asyncio.wait_for(mutation, 3)
+            assert await registry.get_model(old.name, old.version) is replacement
+            assert not old.ready
+    finally:
+        if mutation is not None:
+            await asyncio.gather(mutation, return_exceptions=True)
+        await registry.unload(old.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_runtime_ready_flag_cannot_admit_before_load_returns(
+    sum_model_settings, inference_request, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def load(model):
+        model.ready = True
+        entered.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(SumModel, "load", load)
+    registry = MultiModelRegistry()
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    task = asyncio.create_task(registry.load(sum_model_settings))
+    try:
+        await wait_for_event_or_task(entered, task)
+        name = sum_model_settings.name
+        assert not await plane.model_ready(name)
+        with pytest.raises(ModelNotReady):
+            await plane.infer(inference_request, name)
+        release.set()
+        await task
+        assert await plane.model_ready(name)
+        assert (await plane.infer(inference_request, name)).model_name == name
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await registry.unload(sum_model_settings.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_repository_sync_drains_only_the_stale_unversioned_instance(
+    sum_model_settings, inference_request, model_repository, monkeypatch
+):
+    from mlserver.handlers import ModelRepositoryHandlers
+
+    registry = MultiModelRegistry()
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    handlers = ModelRepositoryHandlers(model_repository, registry)
+    stale = sum_model_settings.model_copy(deep=True)
+    stale.parameters.version = None
+    old = await registry.load(stale)
+    present = sum_model_settings.model_copy(deep=True)
+    present.parameters.version = "__no_version__"
+
+    async def find(name):
+        return [present]
+
+    monkeypatch.setattr(model_repository, "find", find)
+    mutation = None
+    try:
+        with registry._admission.accept(old, old.name):
+            mutation = asyncio.create_task(handlers.load(old.name))
+            async with asyncio.timeout(5):
+                while not registry._admission.is_draining(old):
+                    if mutation.done():
+                        await mutation
+                        pytest.fail("Repository left its stale default loaded")
+                    await asyncio.sleep(0)
+            with pytest.raises(ModelDraining):
+                await plane.infer(inference_request, old.name)
+            response = await plane.infer(inference_request, old.name, present.version)
+            assert response.model_version == present.version
+        assert await asyncio.wait_for(mutation, 5)
+        assert (await registry.get_model(old.name)).version == present.version
+        assert not old.ready
+    finally:
+        if mutation is not None:
+            await asyncio.gather(mutation, return_exceptions=True)
+        await registry.unload(old.name)
 
 
 @pytest.mark.parametrize("replacement", [False, True])
@@ -795,3 +1355,131 @@ async def test_interrupted_unload_all_owns_every_selected_instance(
         for model in models:
             if model.ready:
                 await model.unload()
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_shutdown_during_registry_snapshot_cannot_report_ready(
+    sum_model_settings,
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    plane = DataPlane(Settings(parallel_workers=0, strict_readiness=False), registry)
+    plane.startup_complete()
+    readiness = asyncio.create_task(plane.ready())
+    # The real registry snapshot yields while gathering its per-name registries.
+    asyncio.get_running_loop().call_soon(setattr, registry._admission, "closed", True)
+    try:
+        assert not await asyncio.wait_for(readiness, 5)
+        assert registry._admission.closed
+    finally:
+        await asyncio.gather(readiness, return_exceptions=True)
+        await registry.unload(model.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+async def test_retained_cleanup_error_precedes_busy_replacement_drain(
+    sum_model_settings, monkeypatch
+):
+    registry = MultiModelRegistry()
+    old = await registry.load(sum_model_settings)
+    original_unload = old.unload
+    error = RuntimeError("retained previous cleanup failure")
+
+    async def fail():
+        raise error
+
+    monkeypatch.setattr(old, "unload", fail)
+    try:
+        with pytest.raises(RuntimeError) as first:
+            await registry.load(sum_model_settings.model_copy(deep=True))
+        assert first.value is error
+        current = await registry.get_model(old.name)
+        assert current is not old
+        registry._model_operation_timeout = 0.1
+        with registry._admission.accept(current, current.name):
+            with pytest.raises(RuntimeError) as retry:
+                await asyncio.wait_for(
+                    registry.load(sum_model_settings.model_copy(deep=True)), 5
+                )
+            assert retry.value is error
+            assert not registry._admission.is_draining(current)
+            assert current.ready
+            assert await registry.get_model(current.name) is current
+    finally:
+        registry._model_operation_timeout = 5
+        monkeypatch.setattr(old, "unload", original_unload)
+        await registry.unload(old.name)
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+@pytest.mark.parametrize("cancel_again", [False, True])
+async def test_disconnect_preserves_iterator_close_already_in_progress(
+    sum_model_settings, inference_request, monkeypatch, cancel_again
+):
+    registry = MultiModelRegistry()
+    model = await registry.load(sum_model_settings)
+    plane = DataPlane(Settings(parallel_workers=0), registry)
+    closing, release = asyncio.Event(), asyncio.Event()
+    finished, interrupted = asyncio.Event(), asyncio.Event()
+
+    class Iterator:
+        emitted = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.emitted:
+                raise StopAsyncIteration
+            self.emitted = True
+            return await model.predict(inference_request)
+
+        async def aclose(self):
+            closing.set()
+            try:
+                await release.wait()
+                finished.set()
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+
+    monkeypatch.setattr(model, "predict_stream", lambda _: Iterator())
+
+    async def payloads():
+        yield inference_request
+
+    async def consume():
+        async for response in plane.infer_stream(payloads(), model.name):
+            assert response.outputs
+
+    caller = asyncio.create_task(consume())
+    mutation = None
+    try:
+        await wait_for_event_or_task(closing, caller)
+        caller.cancel()
+        await asyncio.sleep(0)
+        if cancel_again:
+            caller.cancel()
+            await asyncio.sleep(0)
+        assert not interrupted.is_set()
+        assert registry._admission.has_pending
+        mutation = asyncio.create_task(registry.unload(model.name))
+        async with asyncio.timeout(5):
+            while not registry._admission.is_draining(model):
+                await asyncio.sleep(0)
+        assert not mutation.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 5)
+        await asyncio.wait_for(mutation, 5)
+        assert finished.is_set()
+        assert not interrupted.is_set()
+        assert not registry._admission.has_pending
+    finally:
+        release.set()
+        caller.cancel()
+        await asyncio.gather(caller, return_exceptions=True)
+        if mutation is not None:
+            await asyncio.gather(mutation, return_exceptions=True)
+        if await registry.get_models():
+            await registry.unload(model.name)

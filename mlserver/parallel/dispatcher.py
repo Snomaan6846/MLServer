@@ -2,11 +2,12 @@ import asyncio
 from dataclasses import dataclass, field
 
 from typing import cast, TYPE_CHECKING
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from itertools import cycle
 from multiprocessing import Queue
 from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
 from asyncio import Future
 
 from ..utils import (
@@ -16,6 +17,7 @@ from ..utils import (
     with_operation_lock,
 )
 from ..metrics import REGISTRY
+from ..inference_lifetime import retain_inference
 
 from .errors import WorkerError, WorkerStop, NoWorkersAvailable
 from .worker import Worker
@@ -116,16 +118,22 @@ if TYPE_CHECKING:
 
 
 class AsyncResponses:
-    def __init__(self) -> None:
-        self._futures: dict[str, Future[ModelResponseMessage]] = {}
+    """Track response waiters independently of accepted execution ownership."""
 
-        # _workers_map keeps track of which in-flight requests are being served
-        # by each worker
+    def __init__(self) -> None:
+        # Registration, retirement and the Queue send decision can run on
+        # different caller loops. Publish a worker's terminal outcome atomically
+        # with its removal from routing.
+        self._lock = RLock()
+        self._futures: dict[str, Future[ModelResponseMessage]] = {}
+        # A concurrent stop must not retain a waiter its caller already cleared.
+        self._worker_stops: WeakSet[Future] = WeakSet()
+
+        # Map each worker to the message IDs whose callers are still waiting.
         # Empty groups stay weakly keyed. Deleting after observing an empty
         # group can erase a request concurrently registered by a foreign loop.
         self._workers_map: WeakKeyDictionary[Worker, set[str]] = WeakKeyDictionary()
-        # _futures_map keeps track of which worker is serving each in-flight
-        # request
+        # Map each response waiter back to its selected worker incarnation.
         self._futures_map: dict[str, Worker] = {}
 
         self.parallel_request_queue_size = self._get_or_create_metric()
@@ -155,16 +163,17 @@ class AsyncResponses:
         """
         Schedule a response to be resolved in the future.
         """
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        message_id = message.id
-        self._futures[message_id] = future
+        with self._lock:
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            message_id = message.id
+            self._futures[message_id] = future
 
-        # Keep track of allocation for in-flight requests
-        self._track_message(message, worker)
+            # Register the response waiter with its selected worker.
+            self._track_message(message, worker)
 
-        # Monitor current in-flight requests
-        in_flight_count = len(self._futures)
+            # Observe response waiters, including model updates, at scheduling time.
+            in_flight_count = len(self._futures)
         self.parallel_request_queue_size.observe(in_flight_count)
 
         return future
@@ -186,10 +195,12 @@ class AsyncResponses:
             self._clear_message(message_id)
 
     def _clear_message(self, message_id: str) -> None:
-        del self._futures[message_id]
-        worker = self._futures_map.pop(message_id)
-        messages = self._workers_map[worker]
-        messages.remove(message_id)
+        with self._lock:
+            self._worker_stops.discard(self._futures[message_id])
+            del self._futures[message_id]
+            worker = self._futures_map.pop(message_id)
+            messages = self._workers_map[worker]
+            messages.remove(message_id)
 
     def resolve(self, response: ModelResponseMessage):
         """
@@ -233,9 +244,12 @@ class AsyncResponses:
 
     def cancel(self, worker: Worker, exit_code: int):
         """
-        Cancel in-flight requests for worker (e.g. because it died
-        unexpectedly).
+        Fail the response waiters assigned to a worker.
         """
+        with self._lock:
+            self._cancel(worker, exit_code)
+
+    def _cancel(self, worker: Worker, exit_code: int) -> None:
         in_flight = self._workers_map.get(worker, set())
         if in_flight:
             logger.info(
@@ -249,6 +263,9 @@ class AsyncResponses:
             future = self._futures.get(message_id)
             if future is None:
                 continue
+            # Publish assignment before queueing completion on the caller loop.
+            # The Queue send guard must preserve this pending terminal outcome.
+            self._worker_stops.add(future)
             loop = future.get_loop()
             loop.call_soon_threadsafe(self._fail, future, err)
 
@@ -273,6 +290,7 @@ class Dispatcher:
         self._executor = ThreadPoolExecutor()
         self._async_responses = AsyncResponses()
         self._transport: ParentTransport | None = None
+        self._executions: dict[str, tuple[Worker, Callable[[], None]]] = {}
         # The normal update response can settle before a worker's retained
         # model.load() task. These short-lived correlations deliver that final
         # outcome without making transport state the registry's diagnostic
@@ -322,26 +340,22 @@ class Dispatcher:
     def revoke_worker(self, worker: Worker, exit_code: int) -> None:
         """Remove a worker from routing without settling deferred loads."""
         pid = worker.pid
-        if pid is not None and self._workers.get(pid) is worker:
-            del self._workers[pid]
-
-        if pid is not None and self._ready_workers.get(pid) is worker:
-            del self._ready_workers[pid]
-
-        self._reset_round_robin()
-        try:
-            if self._transport is not None and pid is not None:
-                self._transport.forget_worker(worker, exit_code)
-        finally:
-            # Socket retirement can fail after routing has been revoked. The
-            # response waiters still need this incarnation's terminal result.
+        with self._async_responses._lock:
+            if pid is not None and self._workers.get(pid) is worker:
+                del self._workers[pid]
+            if pid is not None and self._ready_workers.get(pid) is worker:
+                del self._ready_workers[pid]
+            self._reset_round_robin()
             self._async_responses.cancel(worker, exit_code)
+        # Transport retirement can invoke callbacks. Terminal outcomes are
+        # already published, and no cross-loop bookkeeping lock is held here.
+        if self._transport is not None and pid is not None:
+            self._transport.forget_worker(worker, exit_code)
 
     def on_worker_stop(self, worker: Worker, exit_code: int):
         """
-        Handler for workers that stopped unexpectedly. Removes the worker from
-        the active pool, resets the round-robin iterator, and cancels all
-        in-flight requests assigned to that worker.
+        Retire a confirmed worker exit from routing and fail its response waiters.
+        The exit also settles accepted executions assigned to this incarnation.
 
         Process exit does not mean its queued responses have been consumed.
         Retire deferred obligations only after the reader reaches the marker
@@ -351,8 +365,19 @@ class Dispatcher:
         try:
             self.revoke_worker(worker, exit_code)
         finally:
+            self.confirm_worker_exit(worker)
             if pid is not None:
                 self.retire_worker_load_settlements(pid)
+
+    def confirm_worker_exit(self, worker: Worker) -> None:
+        for message_id, (owner, _) in list(self._executions.items()):
+            if owner is worker:
+                self._finish_execution(message_id)
+
+    def _finish_execution(self, message_id: str) -> None:
+        execution = self._executions.pop(message_id, None)
+        if execution is not None:
+            execution[1]()
 
     def retire_worker_load_settlements(self, worker_pid: int) -> None:
         """After confirmed exit, enqueue retirement behind queued results."""
@@ -423,6 +448,7 @@ class Dispatcher:
         if isinstance(response, ModelLoadSettlementMessage):
             self._resolve_load_settlement(response)
         else:
+            self._finish_execution(response.id)
             load = self._load_responses.pop(response.id, None)
             if load is not None:
                 settlement_id, worker_pid = load
@@ -525,34 +551,54 @@ class Dispatcher:
     async def dispatch_request(
         self, request_message: ModelRequestMessage
     ) -> ModelResponseMessage:
-        worker, wpid = self._get_worker()
-        if self._transport is not None:
-            # Register before send: ZeroMQ can suspend and a response may
-            # arrive before send returns, unlike the old Queue.put boundary.
-            future = self._async_responses._schedule(request_message, worker)
-            try:
+        worker, pid = self._get_worker()
+        message_id = request_message.id
+        future = self._async_responses._schedule(request_message, worker)
+        release = retain_inference()
+        if release is not None:
+            self._executions[message_id] = (worker, release)
+        try:
+            if self._transport is None:
+                # Exit may race registration from a foreign loop. Once both
+                # owners are registered, a later exit sees this execution.
+                with self._async_responses._lock:
+                    if self._workers.get(pid) is not worker:
+                        self._finish_execution(message_id)
+                        if future not in self._async_responses._worker_stops:
+                            raise NoWorkersAvailable()
+                    elif release is None:
+                        worker.send_request(request_message)
+                    else:
+                        worker.send_request(
+                            request_message,
+                            on_non_delivery=lambda: self._finish_execution(message_id),
+                        )
+            elif release is None:
                 await self._transport.send(worker, request_message)
-            except BaseException:
-                if not future.cancel():
-                    if not future.cancelled():
-                        future.exception()
-                self._async_responses._clear_message(request_message.id)
-                raise
-            return await self._async_responses._wait(request_message.id)
-        worker.send_request(request_message)
-
-        return await self._async_responses.schedule_and_wait(request_message, worker)
+            else:
+                await self._transport.send(
+                    worker,
+                    request_message,
+                    on_non_delivery=lambda: self._finish_execution(message_id),
+                )
+        except BaseException:
+            if not future.cancel() and not future.cancelled():
+                future.exception()
+            self._async_responses._clear_message(message_id)
+            raise
+        return await self._async_responses._wait(message_id)
 
     def _get_worker(self) -> tuple[Worker, int]:
         """
         Get next available worker.
         By default, this is just a round-robin through all the workers.
         """
-        try:
-            worker_pid = next(self._workers_round_robin)
-        except StopIteration:
-            raise NoWorkersAvailable() from None
-        return self._ready_workers[worker_pid], worker_pid
+        with self._async_responses._lock:
+            try:
+                worker_pid = next(self._workers_round_robin)
+            except StopIteration:
+                raise NoWorkersAvailable() from None
+            return self._ready_workers[worker_pid], worker_pid
 
     @with_operation_lock(lambda self, *args, **kwargs: self._worker_starting_lock)
     @defer_cancellation(lambda self, *args, **kwargs: self._model_operation_timeout)

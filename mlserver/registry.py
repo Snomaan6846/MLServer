@@ -3,13 +3,14 @@ import json
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from itertools import chain
 from functools import cmp_to_key, partial
 from prometheus_client import Counter
 
 from .context import model_context
 from .model import MLModel
+from .inference_lifetime import InferenceAdmission, ModelInstanceMap
 from .utils import defer_cancellation, with_operation_lock, create_task_independent
 from weakref import WeakValueDictionary
 from .errors import ModelNotFound
@@ -59,6 +60,20 @@ def _is_load_interrupted(error: BaseException) -> bool:
     )
 
 
+@dataclass(eq=False)
+class ModelLoadOwner:
+    """The serving instance and worker confirmations for one load attempt."""
+
+    model: MLModel
+    retire_routes: list[Callable[[], None]] = field(default_factory=list)
+    pending_worker_swaps: set[object] = field(default_factory=set)
+
+    def require_worker_swap(self) -> Callable[[], None]:
+        token = object()
+        self.pending_worker_swaps.add(token)
+        return partial(self.pending_worker_swaps.discard, token)
+
+
 @dataclass
 class _ModelLoadHook:
     """Worker settlements that this invocation can pass to its frontend load."""
@@ -68,6 +83,7 @@ class _ModelLoadHook:
         default_factory=dict
     )
     cancelled_candidates: dict[int, _ObserveWorkerLoad] = field(default_factory=dict)
+    load_owner: ModelLoadOwner | None = None
 
     def remember(self, error: BaseException, observe: _ObserveWorkerLoad) -> None:
         # Exceptions can define equality or be unhashable. Retain the object
@@ -123,6 +139,13 @@ class _ModelLoadHook:
 _model_load_hook: ContextVar[_ModelLoadHook | None] = ContextVar(
     "model_load_hook", default=None
 )
+
+
+def model_load_owner(model: MLModel) -> ModelLoadOwner:
+    hook = _model_load_hook.get()
+    if hook is not None and hook.owner is not None and hook.load_owner is not None:
+        return hook.load_owner
+    return ModelLoadOwner(model)
 
 
 @dataclass(eq=False)
@@ -229,6 +252,7 @@ class SingleModelRegistry:
         model_initialiser: ModelInitialiser = model_initialiser,
         model_operation_timeout: float = DEFAULT_MODEL_OPERATION_TIMEOUT,
         load_failures: set[tuple[str, str]] | None = None,
+        admission: InferenceAdmission | None = None,
     ):
         # Recorded failures survive removal of an empty single-model registry.
         self._load_failures = load_failures if load_failures is not None else set()
@@ -243,10 +267,10 @@ class SingleModelRegistry:
         self._pending_reload: dict[str, MLModel] = {}
         # These are resource owners, separate from entries eligible for serving.
         # Failed cleanup stays here until an explicit unload retries it.
-        self._cleanup_tasks: dict[MLModel, asyncio.Task] = {}
+        self._cleanup_tasks: ModelInstanceMap[asyncio.Task] = ModelInstanceMap()
         # Keep the dependency separately: cancelling a cleanup task must not
         # let its retry unload resources while native preparation is still live.
-        self._cleanup_preparations: dict[MLModel, asyncio.Task] = {}
+        self._cleanup_preparations: ModelInstanceMap[asyncio.Task] = ModelInstanceMap()
         self._default: MLModel | None = None
 
         self._name = model_settings.name
@@ -254,6 +278,7 @@ class SingleModelRegistry:
         self._on_model_unload = on_model_unload
         self._model_initialiser = model_initialiser
         self._model_operation_timeout = model_operation_timeout
+        self._admission = admission if admission is not None else InferenceAdmission()
 
     @property
     def default(self) -> MLModel | None:
@@ -326,9 +351,11 @@ class SingleModelRegistry:
         """
         Load or reload a model version.
 
-        If a model with the same version is already loaded, a reload is triggered:
-        the new model is loaded first, then the old one is unloaded. If no previous
-        version exists, a fresh load is performed.
+        If the version is already loaded, close its inference admissions and
+        drain accepted work before preparing a replacement. Publication selects
+        the new instance before cleaning up the old one. A drain timeout leaves
+        the busy instance loaded. If no previous version exists, perform a fresh
+        load.
 
         :param model_settings: Settings for the model version to load.
         :param parallel: Whether this load is being performed on a parallel worker.
@@ -336,60 +363,77 @@ class SingleModelRegistry:
             dispatches unload to all workers separately.
         """
         await self._drain_cleanup()
-        version = _get_version(model_settings)
-        previous_loaded_model = self._find_exact_version(version)
-        attempt = None
-        if previous_loaded_model is None and not parallel:
-            attempt = self._begin_initial_load(version or "")
+        cleanup: list[asyncio.Task] = []
+        with self._admission.changing() as drain:
+            version = _get_version(model_settings)
+            previous_loaded_model = self._find_exact_version(version)
+            await drain((previous_loaded_model,))
+            attempt = None
+            if previous_loaded_model is None and not parallel:
+                attempt = self._begin_initial_load(version or "")
 
-        with model_context(model_settings):
-            try:
-                # Hooks may amend settings. Keep an existing instance's configuration
-                # intact and report a failure against the version originally requested.
+            with model_context(model_settings):
                 try:
-                    new_model = self._model_initialiser(
-                        model_settings.model_copy(deep=True)
-                        if previous_loaded_model is not None
-                        else model_settings
+                    # Hooks may amend settings. Preserve the existing instance's
+                    # configuration and attribute failures to the requested version.
+                    try:
+                        new_model = self._model_initialiser(
+                            model_settings.model_copy(deep=True)
+                            if previous_loaded_model is not None
+                            else model_settings
+                        )
+                    except asyncio.CancelledError:
+                        # No preparation exists yet to settle this attempt.
+                        self._finish_initial_load(attempt, failed=False)
+                        raise
+                    logger.debug(
+                        "Preparing model %r version %r", new_model.name, version
                     )
-                except asyncio.CancelledError:
-                    # No preparation exists yet to settle this attempt.
-                    self._finish_initial_load(attempt, failed=False)
+                    new_model = await self._load_model(
+                        new_model,
+                        previous_loaded_model is not None,
+                        attempt,
+                        on_settlement,
+                        on_settlement_registered,
+                        drain=drain,
+                    )
+                except (Exception, BaseExceptionGroup) as error:
+                    # Worker deadlines are represented by WorkerError without a
+                    # confirmed runtime result. Preserve the primary exception,
+                    # but do not turn that uncertainty into a load diagnostic.
+                    # An accepted worker preparation can outlive its interrupted
+                    # response. Its observer retains this exact attempt until the
+                    # runtime result arrives, independently of frontend cleanup.
+                    if attempt is None or not attempt.observing_worker_load:
+                        self._finish_initial_load(
+                            attempt, failed=not _is_load_interrupted(error)
+                        )
                     raise
-                logger.debug("Preparing model %r version %r", new_model.name, version)
-                new_model = await self._load_model(
-                    new_model,
-                    previous_loaded_model is not None,
-                    attempt,
-                    on_settlement,
-                    on_settlement_registered,
-                )
-            except (Exception, BaseExceptionGroup) as error:
-                # Worker deadlines are represented by WorkerError without a
-                # confirmed runtime result. Preserve the primary exception,
-                # but do not turn that uncertainty into a load diagnostic.
-                # An accepted worker preparation can outlive its interrupted
-                # response. Its observer retains this exact attempt until the
-                # runtime result arrives, independently of frontend cleanup.
-                if attempt is None or not attempt.observing_worker_load:
-                    self._finish_initial_load(
-                        attempt, failed=not _is_load_interrupted(error)
+                self._finish_initial_load(attempt, failed=False)
+                # Workers stage replacement publication until the main process
+                # dispatches the old generation's unload separately.
+                if not parallel:
+                    cleanup = self._publish_model(
+                        new_model, previous_loaded_model, attempt
                     )
-                raise
-            self._finish_initial_load(attempt, failed=False)
-            # Workers stage replacement publication until the main process
-            # dispatches the old generation's unload separately.
-            if not parallel:
-                await self._publish_model(new_model, previous_loaded_model, attempt)
 
+        # Publication and route retirement are complete. The lifecycle lock
+        # still owns old cleanup. Worker-backed admission also waits for the
+        # pool to confirm the worker switch.
+        results = await asyncio.gather(
+            *(asyncio.shield(task) for task in cleanup), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         return new_model
 
-    async def _publish_model(
+    def _publish_model(
         self,
         model: MLModel,
         previous: MLModel | None,
         attempt: _InitialLoadAttempt | None,
-    ) -> None:
+    ) -> list[asyncio.Task]:
         # A hook can redirect preparation to another committed version. Both
         # displaced instances stay owned, even if the first cleanup times out.
         target = self._find_exact_version(model.version)
@@ -406,6 +450,12 @@ class SingleModelRegistry:
             old.ready = False
         self._refresh_default()
         self._register(model)
+        # The router otherwise selects the old endpoint until the asynchronous
+        # unload hooks run, even though the new instance is already published.
+        for old in retired:
+            for retire in old._retire_routes:
+                retire()
+            old._retire_routes = ()
         # A load hook may publish a different version than the one requested.
         # Clear both keys only after the replacement has been committed.
         if attempt is not None:
@@ -418,13 +468,7 @@ class SingleModelRegistry:
         # restoring a failure after this instance is later unloaded.
         self._invalidate_initial_load(published_version)
         logger.debug("Published model %r version %r", model.name, model.version)
-        cleanup = [self._start_cleanup(old) for old in retired]
-        results = await asyncio.gather(
-            *(asyncio.shield(task) for task in cleanup), return_exceptions=True
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        return [self._start_cleanup(old) for old in retired]
 
     def _finish_initial_load(
         self, attempt: _InitialLoadAttempt | None, *, failed: bool
@@ -513,6 +557,8 @@ class SingleModelRegistry:
         attempt: _InitialLoadAttempt | None,
         on_settlement: _LoadObserver | None = None,
         on_settlement_registered: _LoadSettlementRegistered | None = None,
+        *,
+        drain: Callable[[Iterable[MLModel | None]], Awaitable[None]],
     ):
         model_msg = f"model '{model.name}'"
         version = _get_version(model.settings) or ""
@@ -522,9 +568,12 @@ class SingleModelRegistry:
         observe_worker_load = None
         preparation = None
         initial_model = model
+        model._preparing = True
+        load_owner = ModelLoadOwner(model)
         hook_models = []
         try:
             target = self._find_exact_version(model.version)
+            await drain((target,))
             reload = reload or (target is not None and target is not model)
             if reload:
                 # For reload scenarios, the model should only be registered
@@ -537,11 +586,18 @@ class SingleModelRegistry:
 
             try:
                 for callback in self._on_model_load:
-                    hook = _ModelLoadHook(asyncio.current_task())
+                    hook = _ModelLoadHook(asyncio.current_task(), load_owner=load_owner)
                     token = _model_load_hook.set(hook)
                     try:
                         model = await callback(model)
+                        model._preparing = True
+                        # Endpoints installed by earlier hooks keep their bound
+                        # methods but share the final instance's admission gate.
+                        load_owner.model = model
                         hook_models.append(model)
+                        target = self._find_exact_version(model.version)
+                        if target is not model:
+                            await drain((target,))
                     except (
                         Exception,
                         asyncio.CancelledError,
@@ -582,6 +638,11 @@ class SingleModelRegistry:
             preparation = asyncio.create_task(model.load())
             if not await asyncio.shield(preparation):
                 raise ModelLoadError(f"Model load returned False for {model_msg}.")
+            # Runtime preparation can also change the version selected at
+            # publication. Drain the final displaced instance before commit.
+            target = self._find_exact_version(model.version)
+            if target is not None and target is not model:
+                await drain((target, model))
             for hooked in hook_models:
                 hooked._load_complete()
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as load_error:
@@ -649,7 +710,10 @@ class SingleModelRegistry:
             raise
 
         logger.info(f"Loaded {model_msg} successfully.")
+        model._retire_routes = tuple(load_owner.retire_routes)
+        model._pending_worker_swaps = load_owner.pending_worker_swaps
         model.ready = True
+        model._preparing = False
 
         return model
 
@@ -657,42 +721,47 @@ class SingleModelRegistry:
     @defer_cancellation(lambda self, *args, **kwargs: self._model_operation_timeout)
     async def unload(self) -> None:
         """
-        Unload all versions of this model. Always a fresh unload — never called
-        as part of a reload operation. Best-effort — all versions are attempted
-        regardless of individual failures. Failures are logged and tracked in
-        metrics but the registry is always cleared, since a model that fails to
-        unload cleanly is still removed from the active registry.
+        Drain accepted inference, then unload all versions of this model.
+        A drain timeout leaves busy instances registered. Once the versions
+        transfer to cleanup owners, their serving entries are cleared even
+        if cleanup fails. Failed resource owners remain available for retry.
+        Every selected version is attempted regardless of another version's
+        cleanup failure. Replacement uses its own displaced-instance cleanup.
         """
-        retained_failures = await self._retry_cleanup()
         models = await self.get_models()
 
-        # Perform all unloads concurrently and wait for results to ensure
-        # state is properly maintained
-        try:
-            # Transfer every selected instance to a resource owner before the
-            # next await. Cancellation can otherwise stop an unload coroutine
-            # before it starts, while the finally block removes its registration.
-            cleanup = [self._start_unload(model) for model in models]
-            results = await asyncio.gather(
-                *(asyncio.shield(task) for task in cleanup if task is not None),
-                return_exceptions=True,
-            )
-            unload_failures = [r for r in results if isinstance(r, BaseException)]
-            if retained_failures:
-                # Report the retained cause after independent versions have
-                # also been attempted. Failed resource owners remain tracked.
-                raise retained_failures[0]
-            if unload_failures:
-                raise ModelUnloadError(
-                    f"Failed to unload {len(unload_failures)} version(s) of "
-                    f"model {self._name}."
+        with self._admission.changing() as drain:
+            await drain(models)
+            retained_failures = await self._retry_cleanup()
+            # Perform all unloads concurrently and wait for results to ensure
+            # state is properly maintained
+            try:
+                # Transfer every selected instance to a resource owner before the
+                # next await. Cancellation can otherwise stop an unload coroutine
+                # before it starts, while the finally block removes its registration.
+                cleanup = [self._start_unload(model) for model in models]
+                results = await asyncio.gather(
+                    *(asyncio.shield(task) for task in cleanup if task is not None),
+                    return_exceptions=True,
                 )
+                unload_failures = [r for r in results if isinstance(r, BaseException)]
+                if retained_failures:
+                    # Report the retained cause after independent versions have
+                    # also been attempted. Failed resource owners remain tracked.
+                    raise retained_failures[0]
+                if unload_failures:
+                    raise ModelUnloadError(
+                        f"Failed to unload {len(unload_failures)} version(s) of "
+                        f"model {self._name}."
+                    )
 
-            logger.info(f"Unloaded all versions of model '{self._name}' successfully.")
-        finally:
-            # Always remove registry entries
-            self._versions.clear()
-            self._clear_default()
+                logger.info(
+                    f"Unloaded all versions of model '{self._name}' successfully."
+                )
+            finally:
+                # Always remove registry entries
+                self._versions.clear()
+                self._clear_default()
 
     @with_operation_lock(lambda self, *args, **kwargs: self._operation_lock)
     @defer_cancellation(lambda self, *args, **kwargs: self._model_operation_timeout)
@@ -710,9 +779,9 @@ class SingleModelRegistry:
         Unlike :meth:`load`, there is no ``parallel`` parameter here because unloading
         is performed the same way on both the main process and worker processes.
 
-        Failures are logged and tracked in metrics but the registry is always
-        updated, since a model that fails to unload cleanly is still removed
-        from the active registry.
+        Normal unload drains accepted inference before retiring the instance.
+        A drain timeout leaves it registered. Once retired, it stays removed
+        from serving even if cleanup fails, and its resource owner is retained.
         """
         await self._unload_version(version, rollback, exact=False)
 
@@ -721,7 +790,7 @@ class SingleModelRegistry:
     async def _unload_exact_version(
         self, version: str | None, rollback: bool = False
     ) -> None:
-        # Worker updates already identify the frontend's selected version.
+        # Worker updates and repository sync identify an exact selected version.
         # An absent unversioned attempt must not select a versioned default.
         await self._unload_version(version, rollback, exact=True)
 
@@ -739,20 +808,23 @@ class SingleModelRegistry:
                 for model in self._cleanup_tasks
                 if model.version == cleanup_version
             ]
-        await self._drain_cleanup(retry=True, models=cleanup_models)
-        if self.empty():
-            return
-        if rollback:
-            model = self._pending_reload.get(version or "")
-            if model is None:
+        with self._admission.changing() as drain:
+            if not rollback:
+                await drain((current,))
+            await self._drain_cleanup(retry=True, models=cleanup_models)
+            if self.empty():
                 return
-        elif exact:
-            model = self._find_exact_version(version)
-            if model is None:
-                return
-        else:
-            model = await self.get_model(version)
-        await self._unload_model(model, rollback)
+            if rollback:
+                model = self._pending_reload.get(version or "")
+                if model is None:
+                    return
+            elif exact:
+                if current is None:
+                    return
+                model = current
+            else:
+                model = await self.get_model(version)
+            await self._unload_model(model, rollback)
 
     def _remove_pending(self, model: MLModel) -> bool:
         # A hook may return another version while the staged entry still has
@@ -840,7 +912,7 @@ class SingleModelRegistry:
         models: Sequence[MLModel] | None = None,
     ) -> None:
         for model, task in list(self._cleanup_tasks.items()):
-            if models is not None and model not in models:
+            if models is not None and not any(model is selected for selected in models):
                 # Preserve serialization across the entire model name while
                 # another version is still mutating. A settled sibling failure
                 # stays recorded but must not trigger an unrelated cleanup retry.
@@ -1014,6 +1086,7 @@ class MultiModelRegistry:
         self._on_model_unload = on_model_unload
         self._model_initialiser = model_initialiser
         self._model_operation_timeout = model_operation_timeout
+        self._admission = InferenceAdmission()
 
     def _get_operation_lock(self, name: str) -> asyncio.Lock:
         return self._operation_locks.setdefault(name, asyncio.Lock())
@@ -1050,6 +1123,7 @@ class MultiModelRegistry:
                 model_initialiser=self._model_initialiser,
                 model_operation_timeout=self._model_operation_timeout,
                 load_failures=self._load_failures,
+                admission=self._admission,
             )
         try:
             return await self._models[model_settings.name].load(
@@ -1133,6 +1207,8 @@ class MultiModelRegistry:
                 del self._models[name]
 
     async def get_model(self, name: str, version: str | None = None) -> MLModel:
+        # Keep selection non-suspending so a serving caller can record
+        # admission before a lifecycle operation changes this instance.
         model_registry = self._get_model_registry(name, version)
         return await model_registry.get_model(version)
 

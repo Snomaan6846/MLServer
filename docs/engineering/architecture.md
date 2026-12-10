@@ -761,10 +761,24 @@ flowchart LR
 
 ### Shutdown Sequence
 
-1. Close `InferencePoolRegistry` (stop all worker processes).
-2. Stop `GRPCServer`.
-3. Stop `RESTServer`.
-4. Stop `MetricsServer`.
+1. Close inference admissions and request cancellation of startup model loads.
+2. Give accepted inference across all models one `shutdown_drain_timeout` window
+   (default 60 seconds). At expiry, end admitted REST response waiting while
+   retaining ownership of unfinished execution and cleanup.
+3. Stop `GRPCServer` and `RESTServer`.
+4. Join accepted startup loads before dismantling shared worker resources.
+5. Close `InferencePoolRegistry`, confirming worker exit and parent-resource cleanup.
+6. Stop `MetricsServer`.
+7. Join retained inference and iterator cleanup within the separate
+   `shutdown_cleanup_timeout` window (default 60 seconds), reporting failure
+   if cleanup does not finish. `start()` joins shutdown before CLI loop teardown.
+   This timeout bounds the server's cleanup wait, not process termination:
+   `asyncio.run()` still cancels and joins pending tasks, and finalizers that
+   defer cancellation can keep the CLI alive beyond the timeout.
+
+The inference drain window is independent of `model_operation_timeout`, which
+covers each accepted model lifecycle operation and its drain. See the
+[inference draining policy](api.md#draining-inference-during-model-changes-and-shutdown).
 
 ---
 

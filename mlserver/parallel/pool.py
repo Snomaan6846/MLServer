@@ -592,12 +592,19 @@ class InferencePool:
                 raise InferencePoolUnavailable(self.name)
             self._retired_models.discard(model)
             parallel_model = self._wrap(model)
-            if _model_load_hook.get() is not None:
+            hook = _model_load_hook.get()
+            if hook is not None:
                 # The pool hook is preparation, not frontend publication. Replay
                 # waits for the registry to finish every subsequent hook as well.
                 self._staged[parallel_model] = (
                     asyncio.get_running_loop().create_future()
                 )
+                if reload and hook.load_owner is not None:
+                    # Workers keep selecting the old version until their unload
+                    # update promotes the prepared replacement.
+                    parallel_model._confirm_worker_swap = (
+                        hook.load_owner.require_worker_swap()
+                    )
                 parallel_model._on_load_complete = lambda: self._commit_model(
                     parallel_model, reload
                 )
@@ -674,7 +681,14 @@ class InferencePool:
             model_settings=model.settings,  # type: ignore
             rollback=rollback,
         )
-        await self._dispatch_owned(unload_message)
+        await self._dispatch_owned(
+            unload_message,
+            on_confirmed=(
+                pending_model._confirm_worker_swap
+                if isinstance(pending_model, ParallelModel) and not rollback
+                else None
+            ),
+        )
 
         # Wrap the model in the ParallelModel class so that the main process
         # does not load/unload the model (only done on workers)
@@ -702,7 +716,11 @@ class InferencePool:
                 self._recovery_task = None
 
     async def _dispatch_owned(
-        self, message: ModelUpdateMessage, candidate: MLModel | None = None
+        self,
+        message: ModelUpdateMessage,
+        candidate: MLModel | None = None,
+        *,
+        on_confirmed: Callable[[], None] | None = None,
     ) -> None:
         # A frontend deadline cannot cancel an update already delivered to an
         # independent process. Keep the response waiter until it settles.
@@ -758,6 +776,20 @@ class InferencePool:
             self._dispatcher.register_load_settlement(message.id, late_settled)
 
         dispatch = asyncio.create_task(self._dispatcher.dispatch_update(message))
+        if on_confirmed is not None:
+            # The caller may time out while the broadcast is still in flight.
+            # Only its confirmed result can release this generation's gate.
+            def confirm_worker_swap(
+                done: asyncio.Task[DispatchUpdateSettlement],
+            ) -> None:
+                if (
+                    not done.cancelled()
+                    and done.exception() is None
+                    and done.result().primary_error is None
+                ):
+                    on_confirmed()
+
+            dispatch.add_done_callback(confirm_worker_swap)
         settlement: DispatchUpdateSettlement | None = None
         try:
             settlement = await asyncio.shield(dispatch)
@@ -1132,6 +1164,7 @@ class InferencePool:
                     )
                 if worker.exitcode is None:
                     raise RuntimeError(f"Worker {pid} has not confirmed exit")
+                self._dispatcher.confirm_worker_exit(worker)
                 await worker.retire_queues(self._settings.parallel_workers_timeout)
                 self._closing_workers.pop(id(worker), None)
             except (Exception, asyncio.CancelledError) as error:

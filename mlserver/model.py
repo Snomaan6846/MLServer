@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from typing import Any
 
 from .codecs import (
@@ -48,6 +48,10 @@ class MLModel:
     with ML models.
     """
 
+    # A replacement must revoke bound HTTP routes before old cleanup can suspend.
+    _retire_routes: tuple[Callable[[], None], ...] = ()
+    _pending_worker_swaps: Collection[object] = ()
+
     def __init__(self, settings: ModelSettings):
         self._settings = settings
         self._on_load_failed: Callable[[], None] = lambda: None
@@ -57,13 +61,19 @@ class MLModel:
         self._outputs_index = _generate_metadata_index(self._settings.outputs)
 
         self.ready = False
+        self._preparing = False
         self._mlserver_log_level = get_log_level()
         self._configure_framework_logger()
 
     @property
+    def _is_loaded(self) -> bool:
+        # A runtime may set ready while its load coroutine is still running.
+        return self.ready and not self._preparing
+
+    @property
     def _is_serving(self) -> bool:
         """Whether this model currently has confirmed capacity for inference."""
-        return self.ready
+        return self._is_loaded
 
     def _configure_framework_logger(self) -> None:
         """Configure framework-specific logging to match MLServer's log level.
@@ -100,6 +110,12 @@ class MLModel:
 
         **This method can be overriden to implement your custom inference
         logic.**
+
+        For in-process inference, client cancellation reaches this coroutine.
+        If native work can continue after cancellation, use
+        `mlserver.inference_lifetime.finish_inference` around that work to
+        retain the model until it finishes. Worker-backed execution stays
+        owned until its response, confirmed non-delivery, or confirmed worker exit.
         """
         raise NotImplementedError("predict() method not implemented")
 
@@ -113,8 +129,15 @@ class MLModel:
 
         Override this method to implement custom streaming. To use that
         implementation, run the model in the main server process.
+
+        Put awaited finalizers inside
+        ``mlserver.inference_lifetime.inference_cleanup()``. This protects
+        cleanup reached during normal iteration as well as cancellation, in
+        the iterator's own task. Keep generation and yields outside that scope.
+        Unmarked code awaited during iteration remains cancellable.
         """
-        yield await self.predict((await payloads.__anext__()))
+        payload = await anext(payloads)
+        yield await self.predict(payload)
 
     def _load_complete(self) -> None:
         """Internal notification after all registry load hooks have succeeded."""

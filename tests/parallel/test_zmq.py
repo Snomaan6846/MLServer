@@ -354,7 +354,7 @@ async def test_cross_loop_send_cancellation_reaches_owner_operation(
     parent.start(Mock(), Mock())
     cancelled = asyncio.Event()
 
-    async def pending(worker: Worker, message: ModelRequestMessage) -> None:
+    async def pending(worker: Worker, message: ModelRequestMessage, _) -> None:
         try:
             await asyncio.Event().wait()
         finally:

@@ -433,7 +433,7 @@ class TestWorkerBinaryProcessing:
                 cast(Any, stub), binary_message(body, sum_model, header_length)
             )
         factory.assert_called_once_with(
-            settings, model_registry, inference_metrics=False
+            settings, model_registry, inference_metrics=False, track_inference=False
         )
 
     @pytest.mark.parametrize(

@@ -62,9 +62,6 @@ async def test_replacement_retains_independent_pool_settings(
     # caller's Settings and B's nested settings, kill A's worker, then wait for
     # confirmed replay/readiness and compare the replacement's native receipt.
     # These mutations exercise isolation, not a public live-reconfiguration API.
-    if transport == "zmq":
-        pytest.importorskip("zmq")
-
     settings = Settings(
         parallel_workers=1,
         parallel_inference_transport=transport,
