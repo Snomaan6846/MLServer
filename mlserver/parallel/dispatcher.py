@@ -334,8 +334,17 @@ class Dispatcher:
         """
         Handler for workers who are now ready to receive traffic.
         """
-        self._ready_workers[worker.pid] = worker  # type: ignore
-        self._reset_round_robin()
+        with self._async_responses._lock:
+            self._ready_workers[worker.pid] = worker  # type: ignore
+            self._reset_round_robin()
+
+    def pause_routing(self) -> dict[int, Worker]:
+        """Withdraw routing atomically with foreign-loop worker selection."""
+        with self._async_responses._lock:
+            workers = dict(self._ready_workers)
+            self._ready_workers.clear()
+            self._reset_round_robin()
+            return workers
 
     def revoke_worker(self, worker: Worker, exit_code: int) -> None:
         """Remove a worker from routing without settling deferred loads."""
@@ -741,8 +750,7 @@ class Dispatcher:
 
     async def stop(self, timeout: float = 5):
         self._active = False
-        self._ready_workers.clear()
-        self._reset_round_robin()
+        self.pause_routing()
         failures: list[BaseException] = []
         if self._transport is not None:
             try:

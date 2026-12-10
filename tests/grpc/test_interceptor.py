@@ -17,11 +17,6 @@ async def test_prometheus_unary_unary(
     inference_service_stub: GRPCInferenceServiceStub,
     model_generate_request: pb.ModelInferRequest,
 ):
-    # send 10 requests
-    num_requests = 10
-    for _ in range(num_requests):
-        _ = await inference_service_stub.ModelInfer(model_generate_request)
-
     grpc_type = "UNARY"
     grpc_service_name = "inference.GRPCInferenceService"
     grpc_method_name = "ModelInfer"
@@ -31,29 +26,21 @@ async def test_prometheus_unary_unary(
         if isinstance(interceptor, PromServerInterceptor)
     ][0]
 
-    # get the number of requests intercepted
-    counted_requests = (
-        prom_interceptor._interceptor._metrics["grpc_server_started_counter"]
-        .labels(
-            grpc_type,
-            grpc_service_name,
-            grpc_method_name,
-        )
-        ._value.get()
+    requests = prom_interceptor._interceptor._metrics[
+        "grpc_server_started_counter"
+    ].labels(grpc_type, grpc_service_name, grpc_method_name)
+    responses = prom_interceptor._interceptor._grpc_server_handled_total_counter.labels(
+        grpc_type, grpc_service_name, grpc_method_name, StatusCode.OK.name
     )
+    # Earlier inference tests can leave multiprocess counter values behind.
+    requests_before = requests._value.get()
+    responses_before = responses._value.get()
+    num_requests = 10
+    for _ in range(num_requests):
+        await inference_service_stub.ModelInfer(model_generate_request)
 
-    # get the number of ok responses intercepted
-    counted_responses = (
-        prom_interceptor._interceptor._grpc_server_handled_total_counter.labels(
-            grpc_type,
-            grpc_service_name,
-            grpc_method_name,
-            StatusCode.OK.name,
-        )._value.get()
-    )
-
-    assert int(counted_requests) == num_requests
-    assert int(counted_requests) == int(counted_responses)
+    assert requests._value.get() - requests_before == num_requests
+    assert responses._value.get() - responses_before == num_requests
 
 
 @pytest.mark.parametrize("settings", [lazy_fixture("settings_stream")])

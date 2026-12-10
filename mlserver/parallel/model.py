@@ -18,6 +18,8 @@ class ModelMethods(Enum):
 
 
 class ParallelModel(MLModel):
+    _dispatcher: Dispatcher
+
     def __init__(self, model: MLModel, dispatcher: Dispatcher):
         super().__init__(model.settings)
         self._on_load_complete: Callable[[], None] = lambda: None

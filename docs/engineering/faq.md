@@ -130,8 +130,19 @@ Check these in order:
 
 ### gRPC requests fail with RESOURCE_EXHAUSTED
 
-The default gRPC message size limit may be too small for your payloads.
-Set `grpc_max_message_length` in `settings.json`:
+Check the error details to identify which limit the request hit:
+
+- `Inference work capacity exhausted` means the model's pool has reached its
+  outstanding request limit.
+- `Inference input capacity exhausted` means the server has no room for
+  another input reservation.
+- `Inference input exceeds … bytes` means the call exceeded the configured
+  inference input limit. For a stream, MLServer counts the serialized bytes
+  across all messages it consumes.
+
+See the [inference admission settings](../reference/settings.md#inference-admission-limits)
+for these limits. If the details identify a gRPC transport message-size limit,
+configure `grpc_max_message_length` in `settings.json`:
 
 ```json
 {
@@ -139,7 +150,7 @@ Set `grpc_max_message_length` in `settings.json`:
 }
 ```
 
-This sets the limit to 100 MB (value is in bytes).
+This sets the transport limit to 100 MiB per message.
 
 ### How do I debug inference errors?
 

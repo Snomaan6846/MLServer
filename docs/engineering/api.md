@@ -468,10 +468,17 @@ Errors return appropriate HTTP status codes with a JSON body:
 | `ModelNotFound` | 404 |
 | `ModelNotReady` | 400 |
 | `InferenceError` | 400 |
+| Inference input exceeds the configured request size | 413 |
 | `InvalidModelURI` or `ModelLoadError` | 422 |
+| Inference input or work capacity exhausted | 429 |
 | `ModelDraining` | 503 |
 | `NoWorkersAvailable` | 503 |
 | Server error | 500 |
+
+An oversized inference body can be rejected during parsing. These 413 responses
+use FastAPI's JSON `detail` field. See the
+[inference admission settings](../reference/settings.md#inference-admission-limits)
+for the input and work limits.
 
 ### gRPC Errors
 
@@ -481,7 +488,9 @@ MLServer errors are mapped to gRPC status codes:
 |-----------|-------------|
 | 400 (for example, `ModelNotReady`) | `INVALID_ARGUMENT` |
 | 404 (`ModelNotFound`) | `NOT_FOUND` |
+| 413 (inference input exceeds the configured request size) | `RESOURCE_EXHAUSTED` |
 | 422 (for example, `ModelLoadError`) | `FAILED_PRECONDITION` |
+| 429 (inference input or work capacity exhausted) | `RESOURCE_EXHAUSTED` |
 | 500 (`ModelUnloadError`) | `INTERNAL` |
 | 503 (`ModelDraining`) | `UNAVAILABLE` |
 | 503 (`NoWorkersAvailable`) | `UNKNOWN` |
@@ -504,6 +513,18 @@ When `metrics_endpoint` is set (default: `/metrics`), a Prometheus-compatible me
 | `rest_server_requests_total` | Counter | `method`, `path`, `status_code` | REST request count |
 | `rest_server_request_duration_seconds` | Histogram | `method`, `path` | REST request latency |
 | `batch_request_queue_size` | Gauge | `model`, `version` | Current adaptive batching queue depth |
+
+When any [inference admission limit](../reference/settings.md#inference-admission-limits)
+is enabled, the metrics server also exposes these replica-wide series without
+model or pool labels.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `mlserver_inference_input_reserved_bytes` | Gauge | Bytes reserved for in-flight inference inputs |
+| `mlserver_inference_input_before_admission` | Gauge | Input reservations awaiting model admission |
+| `mlserver_inference_outstanding` | Gauge | Admitted logical requests whose work has yet to settle |
+| `mlserver_inference_admitted_total` | Counter | Logical requests admitted |
+| `mlserver_inference_settled_total` | Counter | Logical requests settled, including confirmed non-delivery and worker exit |
 
 ---
 
@@ -557,6 +578,9 @@ class MyModel(MLModel):
 | `metrics_endpoint` | string | `/metrics` | Prometheus scrape path (null to disable) |
 | `parallel_workers` | int | `1` | Worker processes per pool. Zero disables parallel inference. Negative server values are rejected. |
 | `parallel_workers_timeout` | int | `5` | Worker shutdown grace timeout (seconds) |
+| `inference_max_outstanding_per_pool` | int | null | Maximum outstanding logical inference requests per pool. Main-process models share one limit. |
+| `inference_input_budget_bytes` | int | null | Replica-wide inference input reservation budget in bytes. |
+| `inference_max_input_bytes` | int | null | Per-request or per-call input size limit and reservation in bytes. Set both input byte settings together. |
 | `model_operation_timeout` | float | `60` | Deadline for an accepted model lifecycle operation, including its inference drain (seconds) |
 | `shutdown_drain_timeout` | float | `60` | Time for accepted inference across all models to drain before transport and worker shutdown (seconds) |
 | `shutdown_cleanup_timeout` | float | `60` | Server wait for retained inference and iterator cleanup after transports and workers stop; expiry fails shutdown, but does not bound process exit (seconds) |

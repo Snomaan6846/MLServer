@@ -3,6 +3,7 @@ import signal
 
 from mlserver.repository.factory import ModelRepositoryFactory
 
+from .inference_capacity import InferenceCapacity
 from .model import MLModel
 from .settings import Settings, ModelSettings, log_runtime_security_mode
 from .logging import configure_logger
@@ -49,6 +50,19 @@ class MLServer:
             )
 
         self._model_registry = self._create_model_registry()
+        if (
+            self._settings.inference_max_outstanding_per_pool is not None
+            or self._settings.inference_input_budget_bytes is not None
+        ):
+            self._model_registry._admission.capacity = InferenceCapacity(
+                self._settings.inference_max_outstanding_per_pool,
+                self._settings.inference_input_budget_bytes,
+                self._settings.inference_max_input_bytes,
+            )
+        if self._metrics_server is not None:
+            self._metrics_server._endpoint.inference_capacity = (
+                self._model_registry._admission.capacity
+            )
         self._model_repository = ModelRepositoryFactory.resolve_model_repository(
             self._settings
         )

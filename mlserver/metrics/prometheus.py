@@ -1,6 +1,7 @@
 import glob
 import os
 import asyncio
+from collections.abc import Iterator
 
 from aiofiles.os import remove
 from prometheus_client import (
@@ -14,6 +15,9 @@ from prometheus_client.multiprocess import MultiProcessCollector, mark_process_d
 from fastapi import Request, Response, status
 
 from ..settings import Settings
+from ..inference_capacity import InferenceCapacity
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
+from prometheus_client.registry import Collector
 
 PROMETHEUS_MULTIPROC_DIR = "PROMETHEUS_MULTIPROC_DIR"
 
@@ -55,10 +59,44 @@ async def stop_metrics(settings: Settings, pid: int):
     await asyncio.gather(*[_remove_if_exists(f) for f in matching_files])
 
 
+class _InferenceCapacityCollector(Collector):
+    def __init__(self, capacity: InferenceCapacity) -> None:
+        self._capacity = capacity
+
+    def collect(self) -> Iterator[Metric]:
+        reserved, waiting, admitted, completed = self._capacity.snapshot()
+        yield GaugeMetricFamily(
+            "mlserver_inference_input_reserved_bytes",
+            "Bytes reserved for inference input",
+            value=reserved,
+        )
+        yield GaugeMetricFamily(
+            "mlserver_inference_input_before_admission",
+            "Input reservations that have not entered model inference",
+            value=waiting,
+        )
+        yield GaugeMetricFamily(
+            "mlserver_inference_outstanding",
+            "Admitted logical inference requests still owned",
+            value=admitted - completed,
+        )
+        yield CounterMetricFamily(
+            "mlserver_inference_admitted",
+            "Logical inference requests admitted",
+            value=admitted,
+        )
+        yield CounterMetricFamily(
+            "mlserver_inference_settled",
+            "Logical inference requests whose ownership ended",
+            value=completed,
+        )
+
+
 class PrometheusEndpoint:
     def __init__(self, settings: Settings):
         self._settings = settings
         configure_metrics(self._settings)
+        self.inference_capacity: InferenceCapacity | None = None
 
     @property
     def _registry(self) -> CollectorRegistry:
@@ -72,8 +110,15 @@ class PrometheusEndpoint:
 
     def handle_metrics(self, req: Request) -> Response:
         headers = {"Content-Type": CONTENT_TYPE_LATEST}
+        output = generate_latest(self._registry)
+        if self.inference_capacity is not None:
+            # Frontend-only state is scraped directly, including when worker
+            # metrics are collected from Prometheus multiprocess files.
+            metrics = CollectorRegistry()
+            metrics.register(_InferenceCapacityCollector(self.inference_capacity))
+            output += generate_latest(metrics)
         return Response(
-            generate_latest(self._registry),
+            output,
             status_code=status.HTTP_200_OK,
             headers=headers,
         )

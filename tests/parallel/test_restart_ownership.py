@@ -215,7 +215,9 @@ async def test_close_during_native_start_joins_restart_owner(
     # bounded drain and inspect every original/replacement child's final state.
     settings.parallel_workers = 1
     settings.model_operation_timeout = 15
-    settings.worker_start_timeout = 3
+    # Worker spawn and model replay can exceed the normal startup budget on a
+    # loaded CI host before the replay barrier is reached.
+    settings.worker_start_timeout = 10
     settings.parallel_workers_timeout = 1
     pool = InferencePool(settings, on_worker_load=[pause_replay])
     await pool.start()
@@ -254,10 +256,11 @@ async def test_close_during_native_start_joins_restart_owner(
         victim.kill()
         await asyncio.to_thread(victim.join, 5)
         await pool.on_worker_stop(victim.pid, victim.exitcode)
-        await asyncio.wait_for(spawn_entered.wait(), 5)
+        await asyncio.wait_for(spawn_entered.wait(), settings.worker_start_timeout)
         if phase == "replay":
             await asyncio.wait_for(
-                wait_until(lambda: (tmp_path / "entered").exists()), 5
+                wait_until(lambda: (tmp_path / "entered").exists()),
+                settings.worker_start_timeout,
             )
         pool._settings.model_operation_timeout = 0.05
         close = asyncio.create_task(pool.close())

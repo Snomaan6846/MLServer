@@ -589,7 +589,12 @@ class SingleModelRegistry:
                     hook = _ModelLoadHook(asyncio.current_task(), load_owner=load_owner)
                     token = _model_load_hook.set(hook)
                     try:
-                        model = await callback(model)
+                        loaded = await callback(model)
+                        # Load hooks can wrap the prepared model without moving
+                        # its execution to another pool.
+                        if loaded._dispatcher is None:
+                            loaded._dispatcher = load_owner.model._dispatcher
+                        model = loaded
                         model._preparing = True
                         # Endpoints installed by earlier hooks keep their bound
                         # methods but share the final instance's admission gate.
