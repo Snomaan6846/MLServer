@@ -34,6 +34,14 @@ class ModelNotReady(MLServerError):
         super().__init__(msg, status.HTTP_400_BAD_REQUEST)
 
 
+class ModelDraining(MLServerError):
+    def __init__(self, name: str, version: str | None = None) -> None:
+        target = name if version is None else f"{name} (version {version})"
+        super().__init__(
+            f"Model {target} is draining.", status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+
+
 class ModelLoadError(MLServerError):
     """Raised when model loading or validation fails (e.g. invalid artifact)."""
 

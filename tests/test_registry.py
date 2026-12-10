@@ -409,7 +409,7 @@ async def test_redirected_publication_revokes_stale_version_authority(
     model = SumModel(model_settings)
     registry._load_failures.add((sum_model_settings.name, "2"))
 
-    await registry._publish_model(model, None, redirected)
+    assert registry._publish_model(model, None, redirected) == []
     registry._finish_initial_load(stale, failed=True)
 
     assert (sum_model_settings.name, "2") not in registry._load_failures

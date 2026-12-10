@@ -10,6 +10,7 @@ from functools import partial
 from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
+from threading import Lock
 from typing import Any
 import uuid
 from weakref import WeakKeyDictionary
@@ -18,7 +19,7 @@ import zmq
 import zmq.asyncio
 
 from .logging import logger
-from .errors import WorkerStop
+from .errors import WorkerError, WorkerStop
 from .messages import ModelRequestMessage, ModelResponseMessage
 from .worker import Worker
 
@@ -157,29 +158,80 @@ class ParentTransport:
             except Exception:
                 logger.exception("ZeroMQ response failure callback raised")
 
-    async def send(self, worker: Worker, message: ModelRequestMessage) -> None:
+    async def send(
+        self,
+        worker: Worker,
+        message: ModelRequestMessage,
+        *,
+        on_non_delivery: Callable[[], None] | None = None,
+    ) -> None:
         """Send a request whose response future the dispatcher already tracks."""
         owner = self._loop
         if owner is None or owner.is_closed() or not owner.is_running():
+            if on_non_delivery is not None:
+                on_non_delivery()
             raise RuntimeError("ZeroMQ response transport is unavailable")
         if asyncio.get_running_loop() is owner:
-            await self._send(worker, message)
+            await self._send(worker, message, on_non_delivery)
             return
         # ParallelModel may be called from another thread's event loop. Keep
         # every socket operation on its owner, while forwarding cancellation.
-        operation = self._send(worker, message)
+        # Cancellation can prevent the forwarded coroutine from starting.
+        # Coordinate that boundary with the caller so a send that may have
+        # reached the socket is settled only by the owner loop.
+        handoff = Lock()
+        started = False
+        cancelled = False
+
+        async def forward() -> None:
+            nonlocal started
+            with handoff:
+                if cancelled:
+                    return
+                started = True
+            await self._send(worker, message, on_non_delivery)
+
+        operation = forward()
         try:
             submitted = asyncio.run_coroutine_threadsafe(operation, owner)
         except BaseException:
             operation.close()
+            if on_non_delivery is not None:
+                on_non_delivery()
             raise
         try:
             await asyncio.wrap_future(submitted)
         except asyncio.CancelledError:
+            with handoff:
+                cancelled = True
+                never_started = not started
+            if never_started and on_non_delivery is not None:
+                on_non_delivery()
             submitted.cancel()
             raise
 
-    async def _send(self, worker: Worker, message: ModelRequestMessage) -> None:
+    async def _send(
+        self,
+        worker: Worker,
+        message: ModelRequestMessage,
+        on_non_delivery: Callable[[], None] | None = None,
+    ) -> None:
+        sending = None
+        try:
+            sending = self._queue_message(worker, message)
+            await self._await_send(worker, sending)
+        except BaseException:
+            # Revocation or receive failure can interrupt the wrapper after
+            # the native send succeeded. Keep that execution owned.
+            if on_non_delivery is not None and (
+                sending is None
+                or sending.cancelled()
+                or (sending.done() and sending.exception() is not None)
+            ):
+                on_non_delivery()
+            raise
+
+    def _queue_message(self, worker: Worker, message: ModelRequestMessage) -> Any:
         # This first step runs on the socket owner. A stop can precede it even
         # when submission and response registration already happened elsewhere.
         exit_code = self._stopped_workers.get(worker)
@@ -207,7 +259,9 @@ class ParentTransport:
             self._unregistered_sockets.discard(sock)
         # Use multiprocessing.Queue's exact default serializer/protocol,
         # including the existing Pydantic and NumPy pickle reducers.
-        sending = self._requests[worker].send(ForkingPickler.dumps(message), copy=True)
+        return self._requests[worker].send(ForkingPickler.dumps(message), copy=True)
+
+    async def _await_send(self, worker: Worker, sending: Any) -> None:
         if sending.done():
             sending.result()
             return
@@ -326,7 +380,17 @@ async def _reply(worker: Worker, request: ModelRequestMessage, replies: Any) -> 
     response = await worker._process_request(request)
     if not isinstance(response, ModelResponseMessage):
         raise TypeError("Unexpected worker inference response")
-    await replies.send(ForkingPickler.dumps(response), copy=True)
+    try:
+        frame = ForkingPickler.dumps(response)
+    except Exception:
+        logger.exception("Could not serialize inference response")
+        frame = ForkingPickler.dumps(
+            ModelResponseMessage(
+                id=response.id,
+                exception=WorkerError(RuntimeError("Could not serialize response")),
+            )
+        )
+    await replies.send(frame, copy=True)
 
 
 async def serve_requests(worker: Worker) -> None:

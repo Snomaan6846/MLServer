@@ -116,6 +116,8 @@ class GRPCServer:
         await self._server.wait_for_termination()
 
     async def stop(self, sig: int | None = None):
+        if not hasattr(self, "_server"):
+            return
         logger.info("Waiting for gRPC server shutdown")
         # TODO: Read from config
         await self._server.stop(grace=5)

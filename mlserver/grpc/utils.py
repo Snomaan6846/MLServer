@@ -1,4 +1,5 @@
 import grpc
+from contextlib import aclosing
 
 from collections.abc import Callable
 from fastapi import status
@@ -6,7 +7,7 @@ from fastapi import status
 from grpc import ServicerContext
 
 from .logging import logger
-from ..errors import MLServerError
+from ..errors import MLServerError, ModelDraining
 
 
 STATUS_CODE_MAPPING = {
@@ -35,6 +36,8 @@ def to_metadata(headers: dict[str, str]) -> tuple[tuple[str, str], ...]:
 
 
 def _grpc_status_code(err: MLServerError):
+    if isinstance(err, ModelDraining):
+        return grpc.StatusCode.UNAVAILABLE
     return STATUS_CODE_MAPPING.get(err.status_code, grpc.StatusCode.UNKNOWN)
 
 
@@ -55,8 +58,9 @@ def handle_mlserver_error(f: Callable):
 def handle_mlserver_stream_error(f: Callable):
     async def _inner(self, request_stream, context):
         try:
-            async for response in f(self, request_stream, context):
-                yield response
+            async with aclosing(f(self, request_stream, context)) as stream:
+                async for response in stream:
+                    yield response
         except MLServerError as err:
             logger.exception(err)
             await context.abort(code=_grpc_status_code(err), details=str(err))

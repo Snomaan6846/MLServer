@@ -67,6 +67,43 @@ class SumModel(MLModel):
         return response
 
 
+BLOCKED_PREDICTION_VALUE = 987654
+
+
+class ControlledSumModel(SumModel):
+    """Sum runtime with opt-in controls for W3 worker and publication tests."""
+
+    async def load(self) -> bool:
+        params = self.settings.parameters
+        extra = (params.extra or {}) if params else {}
+        barrier = extra.get("runtime_load_barrier")
+        if barrier:
+            path = Path(barrier)
+            (path / "entered").touch()
+            while not (path / "release").exists():
+                await asyncio.sleep(0.01)
+        return await super().load()
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        params = self.settings.parameters
+        extra = (params.extra or {}) if params else {}
+        barrier = extra.get("runtime_predict_barrier")
+        if barrier and BLOCKED_PREDICTION_VALUE in self.decode(payload.inputs[0]):
+            path = Path(barrier)
+            (path / "entered").touch()
+            while not (path / "release").exists():
+                await asyncio.sleep(0.01)
+
+        response = await super().predict(payload)
+        response.outputs[0].name = extra.get("runtime_output_name", "total")
+        if (
+            payload.id is not None
+            and extra.get("unserializable_response") == payload.id
+        ):
+            response.parameters = Parameters(unserializable=lambda: None)
+        return response
+
+
 class TextModel(MLModel):
     async def predict(self, payload: InferenceRequest) -> InferenceResponse:
         text = StringCodec.decode_input(payload.inputs[0])[0]

@@ -10,6 +10,12 @@ from typing import Any
 from fastapi import status
 
 from ..errors import MLServerError
+from ..inference_lifetime import (
+    InferenceUses,
+    current_inference_uses,
+    own_inference_task,
+    use_inference,
+)
 from ..logging import logger
 from ..model import MLModel
 from ..types import (
@@ -48,6 +54,7 @@ class AdaptiveBatcher:
         self._predict_stream_fn = model.predict_stream
         self.__requests: Queue[tuple[str, InferenceRequest]] | None = None
         self._async_responses: dict[str, Future[InferenceResponse]] = {}
+        self._request_uses: dict[str, InferenceUses] = {}
         self._batching_task = None
         metrics.register("batch_request_queue", "counter of request queue batch size")
 
@@ -107,6 +114,7 @@ class AdaptiveBatcher:
         loop = asyncio.get_running_loop()
         async_response = loop.create_future()
         self._async_responses[internal_id] = async_response
+        self._request_uses[internal_id] = current_inference_uses()
 
         return internal_id, async_response
 
@@ -123,6 +131,7 @@ class AdaptiveBatcher:
             return response
         finally:
             self._async_responses.pop(internal_id, None)
+            self._request_uses.pop(internal_id, None)
 
     def _start_batcher_if_needed(self):
         if self._batching_task is not None:
@@ -162,10 +171,17 @@ class AdaptiveBatcher:
             # We run prediction as a Task to ensure it gets scheduled
             # immediately.
             # That way, we can process multiple batches concurrently.
-            schedule_with_callback(
-                self._predict_fn(batched.merged_request),
-                partial(self._predict_callback, batched),
+            uses = tuple(
+                use
+                for internal_id in batched.inference_requests
+                for use in self._request_uses.get(internal_id, ())
             )
+            with use_inference(uses):
+                task = schedule_with_callback(
+                    self._predict_fn(batched.merged_request),
+                    partial(self._predict_callback, batched),
+                )
+                own_inference_task(task)
 
     def _predict_callback(self, batched: BatchedRequests, predict_task: Task):
         try:
@@ -210,8 +226,16 @@ class AdaptiveBatcher:
                 # NOTE: Hit timeout, continue
                 pass
 
-            if to_batch:
-                yield BatchedRequests(to_batch)
+            # Callers can cancel while a selected item waits for the rest
+            # of the batch. Only dispatch entries still owned at this point.
+            pending = {
+                internal_id: request
+                for internal_id, request in to_batch.items()
+                if (future := self._async_responses.get(internal_id)) is not None
+                and not future.done()
+            }
+            if pending:
+                yield BatchedRequests(pending)
 
     async def _get_request(self, timeout: float) -> tuple[str, InferenceRequest]:
         if not self._requests.empty():

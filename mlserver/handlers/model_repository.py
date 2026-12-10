@@ -13,8 +13,6 @@ from ..types import (
     State,
 )
 
-NO_VERSION_KEY = "__no_version__"
-
 
 def _model_key(model_settings: ModelSettings) -> tuple[str, str]:
     return (model_settings.name, model_settings.version or "")
@@ -106,8 +104,11 @@ class ModelRepositoryHandlers:
                     "Model failed to load. See the load response and server logs "
                     "for details."
                 )
-        elif not model.ready:
+        elif not model._is_loaded:
             state = State.LOADING
+        elif self._model_registry._admission.is_draining(model):
+            state = State.UNAVAILABLE
+            reason = "Model is draining."
         elif not model._is_serving:
             state = State.UNAVAILABLE
             reason = "Model is loaded but has no eligible worker."
@@ -135,8 +136,7 @@ class ModelRepositoryHandlers:
             model = await self._model_registry.load(model_settings)
 
             # Add to loaded versions set to later remove stale models
-            model_version = model.version if model.version else NO_VERSION_KEY
-            loaded_versions.add(model_version)
+            loaded_versions.add(model.version)
 
         # Remove stale models
         all_models = await self._model_registry.get_models(name)
@@ -144,16 +144,15 @@ class ModelRepositoryHandlers:
         # Cleanup stale versions in parallel
         stale_versions = []
         for model in all_models:
-            model_version = model.version if model.version else NO_VERSION_KEY
-            if model_version not in loaded_versions:
-                stale_versions.append((model.name, model.version))
+            if model.version not in loaded_versions:
+                stale_versions.append(model.settings)
 
         # Unload all stale versions in parallel (best-effort)
         if stale_versions:
             results = await asyncio.gather(
                 *[
-                    self._model_registry.unload_version(model_name, model_version)
-                    for model_name, model_version in stale_versions
+                    self._model_registry._unload_exact_version(model_settings)
+                    for model_settings in stale_versions
                 ],
                 return_exceptions=True,
             )
@@ -165,9 +164,8 @@ class ModelRepositoryHandlers:
                 raise ModelUnloadError(
                     f"Failed to cleanup {len(unload_failures)} of "
                     f"{len(stale_versions)} stale version(s) of model {name} "
-                    f"during repository load sync. Stale versions removed "
-                    "from registry, but some resources "
-                    "may still be held."
+                    f"during repository load sync. A busy version may still be "
+                    "serving and resources may still be held."
                 )
 
         return True

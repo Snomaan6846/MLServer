@@ -1,4 +1,5 @@
 import grpc
+from contextlib import aclosing
 
 from . import dataplane_pb2 as pb
 from .dataplane_pb2_grpc import GRPCInferenceServiceServicer
@@ -99,19 +100,27 @@ class InferenceServicer(GRPCInferenceServiceServicer):
         requests_stream: AsyncIterator[pb.ModelInferRequest],
         context: grpc.ServicerContext,
     ) -> AsyncIterator[pb.ModelInferResponse]:
-        async for request in requests_stream:
-            break
+        try:
+            request = await anext(requests_stream)
+        except StopAsyncIteration:
+            return
 
         use_raw = InferenceServicer._GetReturnRaw(request)
         payloads = self._PayloadsMetadataGenerator(request, requests_stream, context)
 
-        async for result in self._data_plane.infer_stream(
+        stream = self._data_plane.infer_stream(
             payloads=payloads, name=request.model_name, version=request.model_version
-        ):
-            response = ModelInferResponseConverter.from_types(result, use_raw=use_raw)
-            yield response
+        )
+        result = None
+        async with aclosing(stream):
+            async for result in stream:
+                response = ModelInferResponseConverter.from_types(
+                    result, use_raw=use_raw
+                )
+                yield response
 
-        self._SetTrailingMetadata(result, context)
+        if result is not None:
+            self._SetTrailingMetadata(result, context)
 
     async def _PayloadsMetadataGenerator(
         self,

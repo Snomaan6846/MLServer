@@ -73,16 +73,6 @@ async def test_prometheus_stream_stream(
     async def get_stream_request(request):
         yield request
 
-    # send 10 requests
-    num_requests = 10
-    for _ in range(num_requests):
-        _ = [
-            _
-            async for _ in inference_service_stub.ModelStreamInfer(
-                get_stream_request(model_generate_request)
-            )
-        ]
-
     grpc_type = "BIDI_STREAMING"
     grpc_service_name = "inference.GRPCInferenceService"
     grpc_method_name = "ModelStreamInfer"
@@ -92,27 +82,36 @@ async def test_prometheus_stream_stream(
         if isinstance(interceptor, PromServerInterceptor)
     ][0]
 
-    # get the number of requests intercepted
-    counted_requests = (
-        prom_interceptor._interceptor._metrics["grpc_server_stream_msg_received"]
-        .labels(
-            grpc_type,
-            grpc_service_name,
-            grpc_method_name,
-        )
-        ._value.get()
+    requests_counter = prom_interceptor._interceptor._metrics[
+        "grpc_server_stream_msg_received"
+    ].labels(
+        grpc_type,
+        grpc_service_name,
+        grpc_method_name,
     )
 
-    # get the number of ok responses intercepted
-    counted_responses = (
-        prom_interceptor._interceptor._metrics["grpc_server_stream_msg_sent"]
-        .labels(
-            grpc_type,
-            grpc_service_name,
-            grpc_method_name,
-        )
-        ._value.get()
+    responses_counter = prom_interceptor._interceptor._metrics[
+        "grpc_server_stream_msg_sent"
+    ].labels(
+        grpc_type,
+        grpc_service_name,
+        grpc_method_name,
     )
+    # Unregistering collectors does not reset multiprocess backing storage.
+    # Check this run's traffic without assuming the process totals start at zero.
+    requests_before = requests_counter._value.get()
+    responses_before = responses_counter._value.get()
+
+    num_requests = 10
+    for _ in range(num_requests):
+        _ = [
+            _
+            async for _ in inference_service_stub.ModelStreamInfer(
+                get_stream_request(model_generate_request)
+            )
+        ]
+    counted_requests = requests_counter._value.get() - requests_before
+    counted_responses = responses_counter._value.get() - responses_before
 
     inference_request_g = converters.ModelInferRequestConverter.to_types(
         model_generate_request

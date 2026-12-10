@@ -1,8 +1,12 @@
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+
 from fastapi.requests import Request
 from fastapi.responses import Response, HTMLResponse, StreamingResponse
 from fastapi.openapi.docs import get_swagger_ui_html
-
-from collections.abc import AsyncIterator
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 from ..types import (
     MetadataModelResponse,
@@ -129,17 +133,70 @@ class Endpoints:
             yield payload
 
         payloads = payloads_generator(payload)
-        infer_stream = self._data_plane.infer_stream(
-            payloads, model_name, model_version
+        return _InferenceStreamResponse(
+            self._data_plane, payloads, model_name, model_version
         )
 
-        sse_stream = _as_sse(infer_stream)
-        return StreamingResponse(content=sse_stream, media_type="text/event-stream")
+
+class _InferenceStreamResponse(StreamingResponse):
+    def __init__(
+        self,
+        data_plane: DataPlane,
+        payloads: AsyncIterator[InferenceRequest],
+        name: str,
+        version: str | None,
+    ) -> None:
+        self._data_plane = data_plane
+        self._payloads = payloads
+        self._name = name
+        self._version = version
+        super().__init__(iter(()), media_type="text/event-stream")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Select before committing HTTP headers, including when draining
+        # rejects the stream before its first prediction.
+        async with self._data_plane._infer_contextmanager(
+            self._name, self._version
+        ) as model:
+            stream = self._data_plane._predict_stream(self._payloads, model)
+            async with aclosing(stream), aclosing(_as_sse(stream)) as body:
+                self.body_iterator = body
+                await self._stream_until_disconnect(receive, send)
+                if self.background is not None:
+                    await self.background()
+
+    async def _stream_until_disconnect(self, receive: Receive, send: Send) -> None:
+        # A prediction can wait indefinitely between chunks. Listen for the
+        # disconnect even when there is no next HTTP write to detect it.
+        async def send_chunk(message: Message) -> None:
+            try:
+                await send(message)
+            except OSError as exc:
+                raise ClientDisconnect() from exc
+
+        response = asyncio.create_task(self.stream_response(send_chunk))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait(
+                (response, disconnect), return_when=asyncio.FIRST_COMPLETED
+            )
+            if response in done:
+                response.result()
+            if disconnect in done:
+                try:
+                    disconnect.result()
+                except OSError as exc:
+                    raise ClientDisconnect() from exc
+        finally:
+            for task in (response, disconnect):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(response, disconnect, return_exceptions=True)
 
 
 async def _as_sse(
     infer_stream: AsyncIterator[InferenceResponse],
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """
     Helper to convert all the responses coming out of a generator to a
     Server-Sent Event object.
