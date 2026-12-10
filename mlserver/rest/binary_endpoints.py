@@ -21,7 +21,7 @@ from fastapi import HTTPException
 from fastapi.requests import Request
 from fastapi.responses import Response as FastAPIResponse
 
-from ..errors import ModelNotReady
+from contextlib import ExitStack
 from ..types import InferenceRequest, InferenceResponse
 from ..handlers import DataPlane
 from ..utils import insert_headers, extract_headers
@@ -259,13 +259,16 @@ class BinaryTensorEndpoints:
         from ..parallel.messages import ModelRequestMessage
         from ..parallel.model import ParallelModel
 
-        with self._data_plane._infer_metrics(model_name, model_version) as metrics:
+        with (
+            self._data_plane._infer_metrics(model_name, model_version) as metrics,
+            ExitStack() as stack,
+        ):
             try:
                 model = await self._data_plane._model_registry.get_model(
                     model_name, model_version
                 )
-                if not model.ready:
-                    raise ModelNotReady(model_name, model_version)
+                admission = self._data_plane._model_registry._admission
+                admission.check(model, model_name, model_version)
             except Exception:
                 # FastAPI validates before model lookup. Only valid inference
                 # requests belong to accounting; exclude this exceptional-path
@@ -286,6 +289,7 @@ class BinaryTensorEndpoints:
                 and not model.settings.max_batch_size
                 and not model.settings.max_batch_time
             ):
+                stack.enter_context(admission.accept(model, model_name, model_version))
                 message = ModelRequestMessage(
                     model_name=model.name,
                     model_version=model.version,

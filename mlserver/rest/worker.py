@@ -8,6 +8,7 @@ the normal REST algorithms; inference still passes through the DataPlane.
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import json
 import os
@@ -21,7 +22,6 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from ..codecs.json import decode_from_bytelike_json_to_dict, encode_to_json_bytes
-from ..errors import ModelNotReady
 from ..handlers import DataPlane
 from ..parallel.logging import logger
 from ..types import InferenceRequest, InferenceResponse
@@ -176,7 +176,10 @@ async def process_raw_request(
                 # Preserve middleware/context in the worker, while inference
                 # accounting remains in the frontend across worker restarts.
                 data_plane = DataPlane(
-                    worker._settings, worker._model_registry, inference_metrics=False
+                    worker._settings,
+                    worker._model_registry,
+                    inference_metrics=False,
+                    track_inference=False,
                 )
                 setattr(worker, "_rest_raw_data_plane", data_plane)
         finally:
@@ -237,13 +240,16 @@ class RawEndpoints:
                 status_code=400, detail="There was an error parsing the body"
             ) from error
         headers = dict(request.headers)
-        with self._data_plane._infer_metrics(model_name, model_version) as metrics:
+        with (
+            self._data_plane._infer_metrics(model_name, model_version) as metrics,
+            ExitStack() as stack,
+        ):
             try:
                 model = await self._data_plane._model_registry.get_model(
                     model_name, model_version
                 )
-                if not model.ready:
-                    raise ModelNotReady(model_name, model_version)
+                admission = self._data_plane._model_registry._admission
+                admission.check(model, model_name, model_version)
             except Exception:
                 # FastAPI validates before model lookup. Only valid inference
                 # requests belong to accounting; exclude this exceptional-path
@@ -261,6 +267,7 @@ class RawEndpoints:
                 and not model.settings.max_batch_time
                 and _json_content(headers)
             ):
+                stack.enter_context(admission.accept(model, model_name, model_version))
                 message = ModelRequestMessage(
                     model_name=model.name,
                     model_version=model.version,

@@ -19,6 +19,40 @@ def test_negative_server_worker_count_is_rejected():
         Settings(parallel_workers=-1)
 
 
+def test_shutdown_drain_timeout_is_independent(monkeypatch):
+    monkeypatch.delenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", raising=False)
+    monkeypatch.setenv("MLSERVER_MODEL_OPERATION_TIMEOUT", "300")
+    assert Settings(_env_file=None).shutdown_drain_timeout == 60
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", "2.5")
+    settings = Settings(_env_file=None)
+    assert settings.shutdown_drain_timeout == 2.5
+    assert settings.model_operation_timeout == 300
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_shutdown_drain_timeout_requires_positive_finite_seconds(value):
+    with pytest.raises(ValidationError, match="shutdown_drain_timeout"):
+        Settings(shutdown_drain_timeout=value)
+
+
+def test_shutdown_cleanup_timeout_is_independent(monkeypatch):
+    monkeypatch.delenv("MLSERVER_SHUTDOWN_CLEANUP_TIMEOUT", raising=False)
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", "0.5")
+    monkeypatch.setenv("MLSERVER_MODEL_OPERATION_TIMEOUT", "300")
+    assert Settings(_env_file=None).shutdown_cleanup_timeout == 60
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_CLEANUP_TIMEOUT", "2.5")
+    settings = Settings(_env_file=None)
+    assert settings.shutdown_cleanup_timeout == 2.5
+    assert settings.shutdown_drain_timeout == 0.5
+    assert settings.model_operation_timeout == 300
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_shutdown_cleanup_timeout_requires_positive_finite_seconds(value):
+    with pytest.raises(ValidationError, match="shutdown_cleanup_timeout"):
+        Settings(shutdown_cleanup_timeout=value)
+
+
 def test_model_settings_rejects_empty_name():
     with pytest.raises(ValidationError):
         ModelSettings(name="", implementation="tests.fixtures.SumModel")

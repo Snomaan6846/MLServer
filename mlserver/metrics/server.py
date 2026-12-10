@@ -79,4 +79,5 @@ class MetricsServer:
             sig = signal.SIGINT
 
         await stop_metrics(self._settings, os.getpid())
-        self._server.handle_exit(sig=sig, frame=None)
+        if hasattr(self, "_server"):
+            self._server.handle_exit(sig=sig, frame=None)

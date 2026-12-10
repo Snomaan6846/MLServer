@@ -366,7 +366,21 @@ class Settings(BaseSettings):
     )
     """Maximum time in seconds for an accepted model lifecycle operation.
 
-    The timeout starts after the operation's top-level lock is acquired.
+    The deadline starts after the operation's top-level lock is acquired
+    and includes any inference drain before a model change.
+    """
+
+    shutdown_drain_timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
+    """Seconds to wait for accepted inference across all models at server shutdown."""
+
+    shutdown_cleanup_timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
+    """Seconds for retained inference cleanup after transport and worker shutdown.
+
+    Expiry reports failed shutdown rather than successful resource completion.
+    This deadline is independent of the inference drain and model operations.
+    It bounds the server's cleanup wait, not CLI or process termination.
+    asyncio.run() still cancels and joins pending tasks; finalizers which defer
+    cancellation can keep the CLI alive beyond this timeout.
     """
 
     worker_start_timeout: float = Field(default=DEFAULT_WORKER_START_TIMEOUT, gt=0)
