@@ -16,13 +16,14 @@ from .utils import InputOrOutput
 
 # originally taken from: mlserver/rest/responses.py
 class _BytesJSONEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, bytes):
+    def default(self, o: Any) -> Any:
+        if isinstance(o, bytes):
             # If we get a bytes payload, try to decode it back to a string on a
             # "best effort" basis
-            return decode_str(obj)
+            return decode_str(o)
 
-        return super().default(self, obj)
+        # Preserve the standard encoder's error for unsupported non-bytes values.
+        return super().default(o)
 
 
 def _encode_object_to_bytes(obj: Any) -> str:
