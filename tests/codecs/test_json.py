@@ -4,6 +4,7 @@ import numpy as np
 from typing import Any
 
 from mlserver.types import RequestInput, ResponseOutput
+from mlserver.codecs import json as json_codec
 from mlserver.codecs.json import (
     decode_from_bytelike_json_to_dict,
     encode_to_json_bytes,
@@ -41,10 +42,38 @@ def test_decode_input(input: str | bytes, expected: dict):
             b'{"hello":"' + "world".encode("utf-8") + b'","foo":{"bar":"baz"}}',
             {"hello": b"world", "foo": {"bar": "baz"}},
         ),
+        (b'{"hello":"caf\xc3\xa9"}', {"hello": "café".encode("utf-8")}),
     ],
 )
-def test_encode_input(input: Any, expected: bytes):
+@pytest.mark.parametrize("use_orjson", [True, False], ids=["orjson", "stdlib"])
+def test_encode_input(
+    input: Any, expected: bytes, use_orjson: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise both encoders with the same supported payloads, including nested
+    # bytes and UTF-8, so the optional stdlib path stays compatible with orjson.
+    if use_orjson and json_codec.orjson is None:
+        pytest.skip("orjson is unavailable")
+    if not use_orjson:
+        monkeypatch.setattr(json_codec, "orjson", None)
     assert expected == encode_to_json_bytes(input)
+
+
+@pytest.mark.parametrize("unsupported", [object(), {1, 2}], ids=["object", "set"])
+def test_stdlib_encoder_reports_unsupported_value(
+    monkeypatch: pytest.MonkeyPatch, unsupported: Any
+) -> None:
+    # Purpose: Check that the bytes-compatible fallback delegates other values
+    # to the standard JSON encoder with its supported call signature.
+    # Expect: TypeError identifies the unsupported value, rather than reporting
+    # an extra argument passed to the encoder's already-bound default method.
+    # Method: Force the optional orjson fallback and encode a nested unsupported
+    # value alongside a supported bytes value through the public codec function.
+    monkeypatch.setattr(json_codec, "orjson", None)
+    with pytest.raises(
+        TypeError,
+        match=f"Object of type {type(unsupported).__name__} is not JSON serializable",
+    ):
+        encode_to_json_bytes({"bytes": b"valid", "unsupported": unsupported})
 
 
 @pytest.mark.parametrize(

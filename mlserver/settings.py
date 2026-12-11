@@ -162,7 +162,7 @@ def _assert_trusted_runtime_import_path(import_path: str) -> None:
 
 # Conditionally imported due to cyclic dependencies
 if TYPE_CHECKING:
-    from ..model import MLModel
+    from .model import MLModel
 
 
 @contextmanager
