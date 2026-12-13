@@ -31,6 +31,7 @@ from .binary import BinaryTensorError, is_binary_request
 from .utils import (
     response_adapter,
     encode_inference_response_bytes,
+    filter_transport_headers,
 )
 
 if TYPE_CHECKING:
@@ -211,6 +212,15 @@ async def process_raw_request(
                     )
             else:
                 response_headers = extract_headers(response) or {}
+                # The transport owns the framing headers (the same
+                # filter the standard endpoint applies): a model-
+                # supplied content-type must not relabel the JSON
+                # body, and Starlette's media_type produces the
+                # correct Content-Type. CloudEvents and other
+                # application headers pass through. Binary replies
+                # do NOT flow through this branch — the binary
+                # encoder's framing headers are preserved as-is.
+                response_headers = filter_transport_headers(response_headers)
                 encoded = encode_response(response)
                 reply = RawReply(encoded, response_headers)
         finally:
@@ -327,5 +337,9 @@ class RawEndpoints:
                         payload, model_name, model_version
                     )
                     response_headers = extract_headers(prediction) or {}
+                    # The same JSON header policy as the standard endpoint
+                    # and the worker-rendered JSON branch: model-supplied
+                    # framing headers must not relabel the JSON body.
+                    response_headers = filter_transport_headers(response_headers)
                     reply = RawReply(encode_response(prediction), response_headers)
         return _http_response(reply)

@@ -352,6 +352,46 @@ async def test_generate_stream(
             i += 1
 
 
+@pytest.mark.parametrize("settings", [lazy_fixture("settings_stream")])
+@pytest.mark.parametrize("sum_model", [lazy_fixture("text_stream_model")])
+async def test_infer_stream_body_carries_no_transport_headers(
+    rest_client: AsyncClient,
+    generate_request: InferenceRequest,
+    text_stream_model: MLModel,
+):
+    """The stream applies the same response middleware as the unary
+    path, stamping transport headers (Ce-*) onto parameters.headers —
+    the SSE body must not serialize them: SSE carries no per-event
+    headers, and the HTTP response headers were committed when the
+    stream opened."""
+    endpoint = f"/v2/models/{text_stream_model.name}/infer_stream"
+    conn = aconnect_sse(
+        rest_client,
+        "POST",
+        endpoint,
+        json=generate_request.model_dump(),
+        headers={
+            "Ce-Id": "stream-headers-1",
+            "Ce-Specversion": "1.0",
+            "x-custom": "secret-value",
+        },
+    )
+    events = 0
+    async with conn as stream:
+        async for response in stream.aiter_sse():
+            events += 1
+            raw = response.data
+            prediction = InferenceResponse.model_validate(response.json())
+            assert (
+                prediction.parameters is None or not prediction.parameters.headers
+            ), f"transport headers leaked into the SSE body: {raw[:200]}"
+            assert "ce-" not in raw.lower(), raw[:200]
+            assert "secret-value" not in raw, raw[:200]
+            # the payload itself stays intact
+            assert len(prediction.outputs) == 1
+    assert events >= 1
+
+
 async def test_infer_headers(
     rest_client: AsyncClient,
     inference_request: InferenceRequest,
@@ -1031,3 +1071,104 @@ def test_generate_routes_keep_openapi_response_schema(
         assert "200" in responses, route
         assert "content" in responses["200"], route
         assert "InferenceResponse" in str(responses["200"]), route
+
+
+async def test_model_content_type_lowercase_is_also_filtered(
+    data_plane: DataPlane,
+    model_repository_handlers,
+    inference_request: InferenceRequest,
+    sum_model: MLModel,
+    mocker: MockerFixture,
+):
+    """A model supplying LOWERCASE content-type / content-length
+    (the casing many clients echo back) is also filtered — the
+    transport-header filter matches case-insensitively. Lowercase
+    application headers still pass through."""
+    from mlserver.rest.app import create_app
+    from mlserver.types import Parameters
+
+    original_predict = sum_model.predict
+
+    async def predict(payload):
+        resp = await original_predict(payload)
+        resp.parameters = Parameters(
+            headers={
+                "content-type": "application/octet-stream",
+                "content-length": "999",
+                "x-model-header": "passes-through",
+            }
+        )
+        return resp
+
+    with mocker.patch.object(
+        sum_model, "predict", mocker.AsyncMock(side_effect=predict)
+    ):
+        lookup = mocker.AsyncMock(return_value=sum_model)
+        with mocker.patch.object(data_plane._model_registry, "get_model", lookup):
+            data_plane._settings.rest_worker_json = False
+            data_plane._settings.rest_binary_tensor = False
+            app = create_app(
+                data_plane._settings, data_plane, model_repository_handlers
+            )
+            from httpx import AsyncClient
+
+            async with AsyncClient(app=app, base_url="http://test") as client:
+                response = await client.post(
+                    "/v2/models/sum-model/infer",
+                    json=inference_request.model_dump(),
+                )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers.get("x-model-header") == "passes-through"
+    assert b"octet" not in response.content, "lowercase model header leaked"
+
+
+async def test_model_content_type_cannot_relabel_json_response(
+    data_plane: DataPlane,
+    model_repository_handlers,
+    inference_request: InferenceRequest,
+    sum_model: MLModel,
+    mocker: MockerFixture,
+):
+    """A model supplying Content-Type (or content-length) in its
+    response parameters must not relabel the JSON body the endpoint
+    generated — the transport owns the framing headers, the same
+    filter the binary endpoint applies. CloudEvents and other
+    application headers pass through."""
+    from mlserver.rest.app import create_app
+    from mlserver.types import Parameters
+
+    original_predict = sum_model.predict
+
+    async def predict(payload):
+        resp = await original_predict(payload)
+        resp.parameters = Parameters(
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": "999",
+                "X-Model-Header": "passes-through",
+            }
+        )
+        return resp
+
+    lookup = mocker.AsyncMock(return_value=sum_model)
+    with mocker.patch.object(
+        sum_model, "predict", mocker.AsyncMock(side_effect=predict)
+    ):
+        with mocker.patch.object(data_plane._model_registry, "get_model", lookup):
+            data_plane._settings.rest_worker_json = False
+            data_plane._settings.rest_binary_tensor = False
+            app = create_app(
+                data_plane._settings, data_plane, model_repository_handlers
+            )
+            async with AsyncClient(app=app, base_url="http://test") as client:
+                response = await client.post(
+                    "/v2/models/sum-model/infer", json=inference_request.model_dump()
+                )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["content-length"] != "999"
+    # application headers pass through
+    assert response.headers.get("x-model-header") == "passes-through"

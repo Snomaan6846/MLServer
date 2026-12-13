@@ -18,6 +18,24 @@ from ..types import tensordata
 # InferenceResponse subclass emits only the declared fields on the wire.
 response_adapter: TypeAdapter[InferenceResponse] = TypeAdapter(InferenceResponse)
 
+# Transport-owned headers the model-supplied set must not override.
+_TRANSPORT_OWNED_HEADERS = frozenset(
+    {"content-type", "content-length", "inference-header-content-length"}
+)
+
+
+def filter_transport_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Drop the transport-owned headers: the transport recomputes
+    them from the rendered body, so model-supplied values must not
+    override them. Shared by all JSON-rendering paths (endpoint,
+    worker, binary fallback)."""
+    return {
+        k: v
+        for k, v in headers.items()
+        if str(k).lower() not in _TRANSPORT_OWNED_HEADERS
+    }
+
+
 # Parameters take the same declared-schema route: subclass-only fields
 # never reach the client; nested models in the extras keep their
 # serializer configurations.

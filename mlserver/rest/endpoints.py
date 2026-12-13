@@ -25,6 +25,7 @@ from .openapi import get_openapi_schema, get_model_schema_uri, get_model_schema
 from .utils import (
     response_adapter,
     encode_inference_response_bytes,
+    filter_transport_headers,
     to_status_code,
 )
 
@@ -138,6 +139,7 @@ class Endpoints:
         # extract_headers mutates parameters.headers — serializing
         # first would leak request headers (x-*, Ce-*) into the body.
         response_headers = extract_headers(checked)
+        response_headers = filter_transport_headers(response_headers or {})
 
         content = encode_inference_response_bytes(checked)
         response = Response(content=content, media_type="application/json")
@@ -232,8 +234,14 @@ async def _as_sse(
     Server-Sent Event object.
     """
     async for inference_response in infer_stream:
-        # TODO: How should we send headers back?
-        # response_headers = extract_headers(inference_response)
+        # The stream applies the same response middleware as the unary
+        # path, stamping transport headers (Ce-*) onto
+        # parameters.headers — extract them BEFORE encoding, exactly as
+        # the unary path does, or they serialize into the body. SSE
+        # carries no per-event headers, so there is nothing to forward:
+        # the HTTP response headers were committed when the stream
+        # opened.
+        extract_headers(inference_response)
         yield ServerSentEvent(inference_response).encode()
 
 

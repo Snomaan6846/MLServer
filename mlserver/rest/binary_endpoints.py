@@ -50,9 +50,7 @@ from .worker import (
 # are dropped before the response is constructed: a model's
 # ``content-type`` must not relabel a binary frame as JSON, and an echoed
 # ``inference-header-content-length`` must not fork into two values.
-_TRANSPORT_OWNED_HEADERS = frozenset(
-    {"content-type", "content-length", "inference-header-content-length"}
-)
+from .utils import _TRANSPORT_OWNED_HEADERS
 
 
 def encode_worker_binary_reply(
