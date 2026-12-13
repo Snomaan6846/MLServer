@@ -27,7 +27,7 @@ from ..parallel.logging import logger
 from ..types import InferenceRequest, InferenceResponse
 from ..utils import extract_headers, insert_headers
 
-from .binary import is_binary_request
+from .binary import BinaryTensorError, is_binary_request
 from .utils import (
     response_adapter,
     encode_inference_response_bytes,
@@ -133,7 +133,7 @@ def _parse_worker_binary(
     Mirrors the frontend endpoint's ``BinaryTensorError`` handling so both
     processing locations return the same status and body.
     """
-    from .binary import BinaryTensorError, get_header_length, parse_binary_request
+    from .binary import get_header_length, parse_binary_request
 
     try:
         payload, _ = parse_binary_request(body, get_header_length(headers))
@@ -198,7 +198,17 @@ async def process_raw_request(
                 # this module, so the dependency is deferred to call time.
                 from .binary_endpoints import encode_worker_binary_reply
 
-                reply = encode_worker_binary_reply(response, payload)
+                try:
+                    reply = encode_worker_binary_reply(response, payload)
+                except BinaryTensorError as error:
+                    # Mirror the frontend endpoint: an output that cannot be
+                    # represented under its declared datatype is a model error
+                    # (500), not a mistyped inline-JSON fallback.
+                    reply = RawReply(
+                        encode_to_json_bytes({"detail": error.detail}),
+                        {},
+                        status=500,
+                    )
             else:
                 response_headers = extract_headers(response) or {}
                 encoded = encode_response(response)

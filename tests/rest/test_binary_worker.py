@@ -41,7 +41,12 @@ from mlserver.rest.binary_endpoints import (
     encode_worker_binary_reply,
 )
 from mlserver.rest.worker import RawReply
-from mlserver.types import InferenceRequest, InferenceResponse
+from mlserver.types import (
+    InferenceRequest,
+    InferenceResponse,
+    ResponseOutput,
+    TensorData,
+)
 
 # The sum model sums along axis 1: inputs are [batch, features].
 INPUT_SHAPE = [1, 3]
@@ -255,6 +260,49 @@ class TestWorkerBinaryProcessing:
         assert (
             orjson.loads(worker_reply.body[:reply_header_length])["id"] == "parity-id"
         )
+
+    async def test_unrepresentable_narrowing_is_structured_500(
+        self,
+        settings: Settings,
+        model_registry: MultiModelRegistry,
+        sum_model: MLModel,
+    ):
+        """The worker mirror of the frontend endpoint's refusal: an
+        INTEGER source under a float declaration whose values would
+        round produces a 500 reply, not a mistyped inline-JSON
+        fallback (float sources under integer declarations follow the
+        converting-astype contract and pack)."""
+
+        async def predict(payload):
+            return InferenceResponse(
+                model_name=sum_model.name,
+                outputs=[
+                    ResponseOutput(
+                        name="a",
+                        datatype="FP32",
+                        shape=[2],
+                        data=TensorData(
+                            root=np.array([2**24 + 1, 2**24 + 2], dtype=np.int64)
+                        ),
+                    )
+                ],
+            )
+
+        body, header_length = binary_frame(
+            outputs=[{"name": "a", "parameters": {"binary_data": True}}]
+        )
+        with patch.object(sum_model, "predict", AsyncMock(side_effect=predict)):
+            response = await raw.process_raw_request(
+                cast(Any, worker_stub(settings, model_registry)),
+                binary_message(body, sum_model, header_length),
+            )
+
+        assert response.id == "dispatch-id"
+        assert response.exception is None
+        reply = response.return_value
+        assert isinstance(reply, RawReply)
+        assert reply.status == 500
+        assert b"outside the destination range" in reply.body
 
     async def test_worker_reply_matches_local_path_json_negotiation(
         self,

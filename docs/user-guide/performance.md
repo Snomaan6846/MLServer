@@ -106,6 +106,42 @@ appended after a JSON footer carrying a `binary_data_size` parameter per
 binary output. Outputs that negotiate JSON keep inline data, so a request
 can mix both. Malformed binary frames return `400` responses.
 
+An output whose values cannot be represented under its declared
+datatype returns a structured `500` instead of silently packing
+corrupted bytes: integers outside the declared range, integers not
+exactly representable under a float declaration, finite float
+values beyond a narrower float declaration's range (an `FP64`
+`1e300` under `FP32` would overflow to an infinity the model never
+produced), and BOOL values other than 0/1 — but only from
+sources WIDER than BOOL's one-byte storage (an `int8` array
+containing `2` packs byte `2`, matching the converting cast of
+previous releases). Float sources under integer declarations follow
+the `astype` contract of previous releases (an FP64 `1.5` under
+INT32 packs as `1`). Previous releases silently truncated,
+wrapped or coerced the refused classes. An output that negotiates inline JSON
+is unaffected — it receives the lossless values, exactly as before.
+Note the transport difference: the gRPC raw path canonicalises
+non-zero BOOL bytes to 1, where the binary REST path refuses them.
+
+The exactness check is scoped to ndarray outputs whose source dtype
+is wider than the declared datatype. Three cases keep the previous
+releases' converting cast and pack silently: same-width cross-kind
+conversions (a `float32` value under an `INT32` declaration packs as
+its truncated integer), list-backed (non-ndarray) roots, and the
+rounding of an in-range float under a narrower float declaration
+(an `FP64` value under `FP32` packs as its `FP32` rounding — the
+declared datatype's representation is the contract).
+
+Masked-array entries follow their own rule: a masked entry never
+packs a byte that misrepresents it as valid data. Floating
+destinations pack NaN (the same missing-signal a JSON `null` input
+and the gRPC raw path produce). Integer and BOOL destinations have
+no faithful byte — the output falls back to inline JSON, where the
+masked entry renders as `null` (exactly what the plain-JSON response
+serves). Previous releases wrote the array's internal fill value on
+the wire (`1e20` for floats and `999999` for integers —
+plausible-looking valid data — and a non-0/1 byte for BOOL).
+
 Enable this only when the input codecs of models receiving binary requests
 accept NumPy-backed tensor data, such as the ONNX runtime's default NumPy
 codec — the same compatibility consideration as raw FP32 gRPC inputs.
@@ -152,6 +188,7 @@ The JSON and gRPC conversion options work with either transport. Compare
 `"queue"` and `"zmq"` at representative loads, including low concurrency. To
 return to the default transport, set `parallel_inference_transport` to
 `"queue"` and restart.
+
 
 ## ONNX CUDA Settings
 
