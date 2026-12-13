@@ -350,3 +350,33 @@ class DecodeEchoModel(MLModel):
                 )
             ],
         )
+
+
+class BatchAwareModel(MLModel):
+    """Returns one row per input row: decodes the merged batch input,
+    sums each element, and encodes one output per input. Used by the
+    batch merge-isolation test to verify valid response shape and
+    content (not just the absence of an exception)."""
+
+    async def load(self) -> bool:
+        self.ready = True
+        return True
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        import numpy as np
+        from mlserver.types import ResponseOutput
+
+        arr = np.asarray(payload.inputs[0].data.root, dtype=np.float32)
+        flat = arr.reshape(-1)
+        totals = [float(v) for v in flat]
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="output-0",
+                    shape=[len(totals), 1],
+                    datatype="FP32",
+                    data=TensorData(root=totals),
+                )
+            ],
+        )

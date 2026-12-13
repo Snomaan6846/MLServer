@@ -30,15 +30,36 @@ from .shape import Shape
 _BYTES_DATATYPE = "BYTES"
 
 
+def _find_codec(content_type: str) -> Any:
+    """The registered input codec for a content type, if any
+    (deferred import: codecs.utils imports this package's types)."""
+    from ..codecs.utils import find_input_codec
+
+    return find_input_codec(content_type)
+
+
 def _bytes_mode(data: Any, request_input: RequestInput) -> str:
     """Classify a BYTES input's data representation."""
-    if _has_logical_elements(request_input):
-        return "logical"
     params = request_input.parameters
     content_type = getattr(params, "content_type", None) if params is not None else None
     if content_type == "str":
-        # StringCodec contract: complete UTF-8 string elements
+        # StringCodec contract: an EXPLICIT str selector classifies
+        # BEFORE the opaque sentinel mode — a marked entry in a
+        # str-selected batch keeps the string contract (the codec
+        # decodes sentinel-flagged roots element-wise), not NumPy's.
         return "string-codec"
+    if (
+        content_type is not None
+        and content_type != "np"
+        and _find_codec(content_type) is not None
+    ):
+        # A REGISTERED codec's explicit selector: WHOLE elements,
+        # never NumPy's packed-byte interpretation (Base64's
+        # [b"YQ=="] is ONE encoded element). A homogeneous codec
+        # batch merges raw elements and decodes as standalone.
+        return "codec"
+    if _has_logical_elements(request_input):
+        return "logical"
     if is_list_of(data, str):
         return "string"
     if isinstance(data, bytes) or is_list_of(data, bytes):
@@ -57,10 +78,33 @@ def _standalone_elements(  # noqa: C901
     strings, legacy packed buffers split by the codec's itemsize with
     numpy's trailing-NUL stripping.
     """
+    if data is None:
+        # A null root is ONE null element (StringCodec wraps it the same way).
+        return [None]
+    if not isinstance(data, (list, tuple, np.ndarray, bytes, str)):
+        # A bare scalar is not a valid BYTES representation: refuse so
+        # singleton recovery isolates the malformed request.
+        raise ValueError(
+            f"Cannot batch BYTES input '{request_input.name}': the data "
+            f"root is a bare {type(data).__name__} scalar, not a valid "
+            f"BYTES representation"
+        )
+    if mode == "codec":
+        # A REGISTERED codec decodes complete elements (Base64's
+        # [b"YQ=="] is ONE element), never width-based splits.
+        if isinstance(data, (bytes, str)):
+            return [data]
+        if isinstance(data, (list, tuple)):
+            return list(data)
+        if isinstance(data, np.ndarray):
+            return data.reshape(-1).tolist()
+        return [data]
     if mode == "logical":
         return list(data)
     if mode == "string-codec":
-        if isinstance(data, bytes):
+        # A SCALAR (bare str/bytes) is ONE element — iterating would
+        # split a string into characters.
+        if isinstance(data, (bytes, str)):
             data = [data]
         return [decode_str(elem) for elem in data]
     if mode == "string":
@@ -75,43 +119,321 @@ def _standalone_elements(  # noqa: C901
             else 1
         )
         if len(buffer) % itemsize != 0:
-            # Cannot split coherently — keep as-is and let the codec
-            # surface the inconsistency
+            # Cannot split coherently — keep as-is; the codec surfaces it
             return list(data)
         # numpy's fixed-width 'S' decode IS the semantics we want
         # (trailing-NUL stripping + itemsize slicing) — call it directly
-        # instead of reimplementing (5.6x faster on large buffers)
+        # (5.6x faster on large buffers)
         return np.frombuffer(buffer, dtype=f"S{itemsize}").tolist()
+    if mode == "other" and isinstance(data, str):
+        # A bare string decodes through the declared shape's 'S' dtype
+        # ("hello" under [1, 1] is b"h"); the ASCII cast raises as standalone.
+        return [np.asarray(data, dtype=to_dtype(request_input)).item()]
+    if mode == "other" and isinstance(data, np.ndarray):
+        # An ndarray decodes through to_dtype's 'S' conversion (U1 -> S1),
+        # not its own tolist() (which yields str for Unicode arrays).
+        return np.asarray(data, dtype=to_dtype(request_input)).reshape(-1).tolist()
     return None
 
 
-def _normalize_bytes_entries(
-    entries: list[tuple[Any, RequestInput]],
-) -> tuple[list[Any], bool]:
-    """Normalize mixed BYTES representations to per-contract elements.
+def _entry_element_count(request_input: RequestInput) -> int:
+    """The element count the entry's declared shape promises."""
+    count = 1
+    for dim in request_input.shape:
+        count *= dim
+    return count
 
-    Returns the (possibly unchanged) data list and whether normalization
-    to logical elements occurred.  Each entry contributes the elements
-    its own codec contract decodes standalone, so merged values (and
-    their types) match the unbatched behaviour exactly.
-    """
-    # O(1) pre-check: only pay per-element classification when at least
-    # one entry actually carries the logical-elements flag — restoring
-    # the pre-change merge cost for non-binary-tensor traffic.
-    if not any(_has_logical_elements(request_input) for _, request_input in entries):
-        return [data for data, _ in entries], False
 
-    modes = [_bytes_mode(data, request_input) for data, request_input in entries]
-    if len(set(modes)) == 1:
-        return [data for data, _ in entries], False
+def _validate_entry_count(elements: list, request_input: RequestInput) -> None:
+    """A normalized entry must deliver EXACTLY the element count its
+    declared shape promises: an entry whose per-contract
+    normalization produces a different count ([b"hi"] under a [1, 1]
+    shape splits to two width-1 elements) would merge into a batch
+    whose declared shape no longer matches its data — the failure
+    then lands at PREDICTION time and fails EVERY request in the
+    batch, past the singleton-recovery point. Refuse the merge at
+    construction: the adaptive batcher retries each request
+    individually, and only the malformed request fails."""
+    expected = _entry_element_count(request_input)
+    if len(elements) != expected:
+        raise ValueError(
+            f"Cannot batch input '{request_input.name}': its data "
+            f"normalizes to {len(elements)} elements but its declared "
+            f"shape {request_input.shape} promises {expected}"
+        )
 
+
+def _validate_entry_count_for_mode(
+    elements: list, request_input: RequestInput, mode: str
+) -> None:
+    """The count validation applies to NUMPY-contract modes only: the
+    legacy/other representations decode through the shape-derived
+    fixed-width 'S' dtype at prediction time, so a shape/data count
+    mismatch fails EVERY request in the batch past the
+    singleton-recovery point. WHOLE-ELEMENT codec contracts
+    (string-codec, registered codecs) define their own element
+    boundaries — the codec decodes complete elements and never reads
+    the declared shape — so the NumPy shape-product count cannot
+    describe their data: imposing it would refuse inputs the codec
+    itself accepts (a str-selected scalar "abc" under shape [1, 3]
+    is ONE element to StringCodec, exactly as it decodes
+    standalone)."""
+    if mode in ("string-codec", "codec"):
+        return
+    _validate_entry_count(elements, request_input)
+
+
+def _explicit_ct(request_input: RequestInput) -> str | None:
+    # The input's explicit content-type selector, if set
+    if request_input.parameters and request_input.parameters.content_type:
+        return request_input.parameters.content_type
+    return None
+
+
+def _normalize_entries(
+    entries: list[tuple[Any, RequestInput]], modes: list[str]
+) -> list[Any]:
+    """Normalize every entry to its standalone element list, validating
+    the element count against the declared shape per entry."""
     normalized = []
     for (data, request_input), mode in zip(entries, modes):
         elements = _standalone_elements(data, request_input, mode)
         if elements is None:
-            elements = list(data) if isinstance(data, list) else data
+            elements = list(data) if isinstance(data, list) else [data]
+        _validate_entry_count_for_mode(elements, request_input, mode)
         normalized.append(elements)
-    return normalized, True
+    return normalized
+
+
+def _normalize_bytes_entries(
+    entries: list[tuple[Any, RequestInput]],
+    metadata_content_type: str | None = None,
+) -> tuple[list[Any], bool, bool]:
+    """Normalize mixed BYTES representations to per-contract elements.
+
+    Returns the (possibly unchanged) data list, whether normalization
+    to logical elements occurred, and whether the entries share the
+    string codec's selector (a homogeneous StringCodec batch keeps it,
+    so the model decodes the merged batch through the same codec an
+    unbatched request uses). Each entry contributes the elements its
+    own codec contract decodes standalone, so merged values (and their
+    types) match the unbatched behaviour exactly.
+
+    ``metadata_content_type`` is the MODEL's input metadata selector
+    for this input (the same selector ``decode_request_input`` honors
+    at decode time): a metadata ``"str"`` selector makes StringCodec
+    the effective codec for EVERY entry of the input, so entries are
+    classified by the string codec's whole-element boundaries — the
+    shape-derived itemsize splits are the NUMPy codec's contract and
+    would corrupt the string codec's elements (``b"hi"`` under a
+    ``[1, 1]`` shape splitting to ``h`` and ``i`` — three elements
+    delivered for two requests, with the merge SUCCEEDING so no
+    singleton retry runs).
+    """
+    # Metadata selects the codec for entries without their own selector
+    # (the same precedence decode_request_input applies). FAST PATH:
+    # plain lists with no selection state skip the O(N) scans below.
+    explicit_selectors = set()
+    for _, request_input in entries:
+        explicit_ct = _explicit_ct(request_input)
+        if explicit_ct is not None:
+            explicit_selectors.add(explicit_ct)
+
+    # Two-tier fast join (raw-join semantics, no normalization marker —
+    # the decode type is preserved at every batch size): Tier 1 = no
+    # sentinel, all plain lists; Tier 2 = logical entries + plain
+    # STRING lists. BYTES/ndarrays take the classification below;
+    # non-batch dims must MATCH.
+    if metadata_content_type is None and not explicit_selectors:
+        if not any(_has_logical_elements(ri) for _, ri in entries) and all(
+            isinstance(data, list) for data, _ in entries
+        ):
+            return [data for data, _ in entries], False, False
+
+        def _fast_joinable(data, ri):
+            if _has_logical_elements(ri):
+                return isinstance(data, list) or (
+                    isinstance(data, np.ndarray) and data.dtype == object
+                )
+            # A non-sentinel entry is joinable only as a STRING list:
+            # string elements are unaffected by the sentinel parameter
+            # the joined parameters carry. A BYTES list's standalone
+            # decode uses the 'S' width interpretation (NULs stripped)
+            # while the merged sentinel switches to logical-element
+            # semantics (NULs preserved) — those mixes refuse below.
+            return isinstance(data, list) and is_list_of(data, str)
+
+        if (
+            all(_fast_joinable(data, ri) for data, ri in entries)
+            and len({tuple(ri.shape[1:]) for _, ri in entries}) == 1
+        ):
+            return (
+                [
+                    data if isinstance(data, list) else data.tolist()
+                    for data, _ in entries
+                ],
+                False,
+                False,
+            )
+
+    modes = []
+    for data, request_input in entries:
+        explicit_ct = _explicit_ct(request_input)
+        if explicit_ct is None and metadata_content_type == "str":
+            modes.append("string-codec")
+        elif (
+            explicit_ct is None
+            and metadata_content_type is not None
+            and metadata_content_type != "np"
+            and _find_codec(metadata_content_type) is not None
+        ):
+            # The metadata selects a REGISTERED codec: its
+            # whole-element contract applies to UNTAGGED entries — a
+            # bytes list must never take NumPy's packed-byte
+            # interpretation (a width-1 unpack strips NULs and hands
+            # the codec a DIFFERENT element than standalone). "np"
+            # and unregistered selectors keep the classification.
+            modes.append("codec")
+        else:
+            modes.append(_bytes_mode(data, request_input))
+
+    # A batch can decode through only ONE codec (each entry's EFFECTIVE
+    # codec = explicit selector, else metadata). Mixing effective codecs
+    # mis-decodes some entries with the merge SUCCEEDING — no retry.
+    # Refuse the MIXED batch (singleton-recovery contract). CONFLICTING
+    # EXPLICIT selectors refuse regardless of metadata (np + base64
+    # would pass the base64 element through undecoded).
+    if len(explicit_selectors) > 1:
+        raise ValueError(
+            f"Cannot batch BYTES inputs with conflicting codec "
+            f"selectors: entries explicitly select "
+            f"{sorted(explicit_selectors)} — the merged batch would "
+            f"decode through one codec and mis-decode the other "
+            f"entries' elements"
+        )
+    if metadata_content_type is not None:
+        effective_codecs = {
+            (_explicit_ct(request_input) or metadata_content_type)
+            for _, request_input in entries
+        }
+        if len(effective_codecs) > 1:
+            raise ValueError(
+                f"Cannot batch BYTES inputs with conflicting codec "
+                f"selectors: the input's metadata selects "
+                f"'{metadata_content_type}' but entries explicitly "
+                f"select "
+                f"{sorted(c for c in effective_codecs if c != metadata_content_type)} "
+                f"— the merged batch would decode through one codec "
+                f"and mis-decode the other entries' elements"
+            )
+    # A HOMOGENEOUS string-codec batch keeps that selector: the model
+    # decodes a plain list of strings, exactly what each entry
+    # delivers unbatched; the whole-element normalization also
+    # protects fixed-width data from 'S' truncation (b"hello" under
+    # [1, 1] -> b"h"). Runs BEFORE the sentinel shortcut: a MARKED
+    # entry under str selection also lands here, and the shortcut's
+    # raw join would cast through the sampled 'S' width.
+    if modes and all(mode == "string-codec" for mode in modes):
+        return _normalize_entries(entries, modes), True, True
+
+    # Sentinel entries mixed with non-sentinel BYTES have CONFLICTING
+    # decode semantics: the raw join leaks the sentinel into the
+    # merged parameters (switching the non-sentinel decode). Refuse
+    # (singleton-recovery contract).
+    has_sentinel_mix = any(_has_logical_elements(ri) for _, ri in entries) and any(
+        not _has_logical_elements(ri) for _, ri in entries
+    )
+    if has_sentinel_mix:
+        non_sentinel_bytes = any(
+            isinstance(data, list) and not is_list_of(data, str)
+            for data, ri in entries
+            if not _has_logical_elements(ri)
+        )
+        if non_sentinel_bytes:
+            raise ValueError(
+                f"Cannot batch input '{entries[0][1].name}': the "
+                "entries mix already-logical elements (exact byte "
+                "preservation) with width-interpreted BYTES "
+                "elements — no merge preserves both standalone "
+                "decode behaviors; retry the requests separately"
+            )
+
+    # Mixed BYTES representations MUST share one representation before
+    # the data merge — a fixed-width 'S' dtype sampled from one entry
+    # truncates longer elements from another (b"hello" -> b"h" under
+    # S1) even with no sentinel. The sentinel pre-check is an O(1)
+    # shortcut; the representation check catches the mixed case.
+    if any(_has_logical_elements(request_input) for _, request_input in entries):
+        if len(set(modes)) == 1:
+            return [data for data, _ in entries], False, False
+
+        return _normalize_entries(entries, modes), True, False
+
+    # No sentinel: still normalize when BYTES entries would truncate —
+    # mixed ndarray + non-ndarray (the concatenate path samples a
+    # fixed-width dtype), or all-ndarray with DIFFERENT dtypes (the
+    # first entry's dtype truncates later entries, order-dependent).
+    # Both normalize to standalone logical elements (object dtype).
+    all_ndarrays = all(isinstance(data, np.ndarray) for data, _ in entries)
+    if all_ndarrays:
+        dtypes = {data.dtype for data, _ in entries}
+        content_types = {_explicit_ct(ri) for _, ri in entries}
+        if len(dtypes) > 1 or len(content_types) > 1:
+            # Different ndarray dtypes OR conflicting content_type
+            # parameters: normalize through each entry's OWN codec
+            # mode (the same per-entry resolution as the mixed
+            # branch) so the delivery type does not depend on batch
+            # composition — an unbatched request and a mixed batch
+            # both deliver strings.
+            return _normalize_entries(entries, modes), True, False
+        return [data for data, _ in entries], False, False
+
+    has_ndarray = any(isinstance(data, np.ndarray) for data, _ in entries)
+    has_non_ndarray = any(not isinstance(data, np.ndarray) for data, _ in entries)
+    # A bare STR scalar cannot merge raw with lists (the join paths
+    # raise or crash); differing codec modes among non-ndarray entries
+    # would merge through the SAMPLED dtype, silently changing element
+    # types. Same-mode bare BYTES scalars keep the raw join
+    # (decode-equivalent). A LONE str scalar keeps the original string
+    # (the raw passthrough): the model may select StringCodec
+    # through metadata the batcher cannot see, and each codec applies
+    # its OWN contract at decode time.
+    has_scalar = any(not isinstance(data, (list, np.ndarray)) for data, _ in entries)
+    has_list = any(isinstance(data, list) for data, _ in entries)
+    has_str_scalar = any(isinstance(data, str) for data, _ in entries)
+    distinct_modes = set(modes)
+    if (
+        (has_ndarray and has_non_ndarray)
+        or (has_str_scalar and len(entries) > 1)
+        or len(distinct_modes) > 1
+        or (has_scalar and has_list)
+    ):
+        # With NO codec owner, normalizing would split a raw buffer at
+        # the shape-derived width BEFORE a request codec runs. Refuse
+        # (singleton-recovery contract): each singleton keeps its RAW
+        # representation and its codec sees the original data.
+        codec_owner = (
+            any(_has_logical_elements(ri) for _, ri in entries)
+            or explicit_selectors
+            or metadata_content_type is not None
+        )
+        if not codec_owner:
+            raise ValueError(
+                f"Cannot batch input '{entries[0][1].name}': the "
+                "entries mix BYTES representations but no codec "
+                "selector, metadata, or logical-elements marker "
+                "establishes which codec owns the decode — the merge "
+                "would apply the NumPy packed-byte contract that a "
+                "request-level codec may not expect; retry the "
+                "requests separately"
+            )
+        # Normalize every entry to its standalone logical elements
+        # using its OWN codec mode (a StringCodec entry decodes to
+        # strings, a NumPy codec entry to per-element values) —
+        # object dtype preserves exact values and lengths.
+        return _normalize_entries(entries, modes), True, False
+
+    return [data for data, _ in entries], False, False
 
 
 def _get_data(payload: RequestInput | ResponseOutput):
@@ -219,8 +541,16 @@ def _merge_data(
 
 
 class BatchedRequests:
-    def __init__(self, inference_requests: dict[str, InferenceRequest] = {}):
-        self.inference_requests = inference_requests
+    def __init__(
+        self,
+        inference_requests: dict[str, InferenceRequest] | None = None,
+        metadata_inputs: dict[str, Any] | None = None,
+    ):
+        self.inference_requests = inference_requests or {}
+        # The MODEL's input metadata index (name -> MetadataTensor) —
+        # the same map MLModel.decode uses: the merge normalizes by the
+        # boundaries the effective codec actually decodes with.
+        self._metadata_inputs = metadata_inputs or {}
 
         # External IDs represent the incoming prediction IDs that need to match
         # 1:1 between request and response.
@@ -287,13 +617,74 @@ class BatchedRequests:
             batch_size += minibatch_shape.batch_size
 
         sampled = next(iter(request_inputs.values()))
+
+        # Mixed datatypes silently corrupt values (the merge casts to
+        # the SAMPLED dtype): refuse, never silently change a value.
+        declared = {str(ri.datatype) for ri in request_inputs.values()}
+        if len(declared) > 1:
+            raise ValueError(
+                f"Cannot batch inputs with different datatypes: "
+                f"{', '.join(sorted(declared))} for input "
+                f"'{sampled.name}' — the merge would silently change "
+                f"values that do not fit the sampled datatype"
+            )
+        # Incompatible non-batch dimensions corrupt REQUEST ISOLATION
+        # (CWE-130): flattening [1,2]+[1,1]+[1,3] under a sampled [N,2]
+        # mixes two requests in one row. Only the batch dimension may
+        # differ. BYTES is exempt ONLY for legacy packed buffers (the
+        # last dimension is the element WIDTH); ALL-LOGICAL tensors
+        # fail at PREDICTION time, past singleton recovery.
+        all_logical = all(_has_logical_elements(ri) for ri in request_inputs.values())
+        if str(sampled.datatype) != _BYTES_DATATYPE or all_logical:
+            non_batch_shapes = {tuple(ri.shape[1:]) for ri in request_inputs.values()}
+            if len(non_batch_shapes) > 1:
+                raise ValueError(
+                    f"Cannot batch inputs with incompatible shapes: "
+                    f"{', '.join(str(list(s)) for s in sorted(non_batch_shapes))} "
+                    f"for input '{sampled.name}' — the merged tensor "
+                    f"would mix elements from different requests"
+                )
+
         normalized = False
         if str(sampled.datatype) == _BYTES_DATATYPE:
             # Mixed BYTES representations must share one codec mode
-            # before the data merge.
-            all_data, normalized = _normalize_bytes_entries(entries)
+            # before the merge. The MODEL METADATA selector (the
+            # effective codec) takes precedence over the per-entry
+            # classification, exactly as at decode time.
+            metadata_tensor = self._metadata_inputs.get(sampled.name)
+            metadata_content_type = (
+                getattr(metadata_tensor.parameters, "content_type", None)
+                if metadata_tensor is not None
+                and metadata_tensor.parameters is not None
+                else None
+            )
+            all_data, normalized, keep_str = _normalize_bytes_entries(
+                entries, metadata_content_type
+            )
+            if normalized and not keep_str:
+                # Normalized entries decode through reshape against the
+                # merged shape: the concatenated TOTAL must match, or
+                # the failure lands past the singleton-recovery point.
+                # Only the TOTAL matters (the width exemption dies
+                # here; string-codec groups decode through their codec).
+                total_elements = sum(
+                    len(d) if isinstance(d, (list, tuple)) else 1 for d in all_data
+                )
+                non_batch_product = 1
+                for dim in sampled.shape[1:]:
+                    non_batch_product *= dim
+                if total_elements != batch_size * non_batch_product:
+                    raise ValueError(
+                        f"Cannot batch inputs with incompatible shapes: "
+                        f"the entries normalize to {total_elements} elements "
+                        f"but the merged shape "
+                        f"{[batch_size, *sampled.shape[1:]]} for input "
+                        f"'{sampled.name}' declares "
+                        f"{batch_size * non_batch_product}"
+                    )
         else:
             all_data = [data for data, _ in entries]
+            keep_str = False
 
         # The dtype-specific merge needs a valid datatype, but requests
         # assembled without pydantic validation (the gRPC converters
@@ -325,16 +716,40 @@ class BatchedRequests:
             dtype = np.dtype(object)
 
         data = _merge_data(all_data, dtype=dtype)
-
         if normalized:
-            all_params[LOGICAL_BYTES_ELEMENTS] = LOGICAL_BYTES_SENTINEL
-            # A per-request content_type (e.g. "str") would select that
-            # codec for the WHOLE merged batch and mis-decode the other
-            # requests' normalized byte elements (a cross-request
-            # failure).  Clear it so codec selection falls back to the
-            # datatype — the NumPy codec honours the logical-elements
-            # contract that _normalize_bytes_entries established.
-            all_params.pop("content_type", None)
+            if keep_str:
+                # A homogeneous StringCodec batch KEEPS its shared
+                # selector: the merged elements are plain strings, and
+                # the model decodes them through the same codec an
+                # unbatched request uses (a list, not an ndarray).
+                all_params["content_type"] = "str"
+            else:
+                all_params[LOGICAL_BYTES_ELEMENTS] = LOGICAL_BYTES_SENTINEL
+                # A per-request content_type would select that codec
+                # for the WHOLE merged batch and mis-decode the other
+                # requests' elements. Clear it (selection falls back to
+                # metadata + the sentinel). EXCEPTION: a shared
+                # explicit "np" is RETAINED — every entry selecting
+                # the same codec is safe, and metadata must not
+                # override the requests' choice.
+                explicit_selectors = {_explicit_ct(ri) for _, ri in entries}
+                if explicit_selectors != {"np"}:
+                    all_params.pop("content_type", None)
+        # The batch-normalized marker gates the implicit NumPy fallback
+        # in decode_request_input — set ONLY on merged BYTES inputs the
+        # batcher CONVERTED to logical elements. Raw joins of
+        # already-logical entries do NOT set it: the model-facing
+        # decode type must stay the RAW TensorData those requests
+        # receive standalone.
+        from ..codecs.utils import _BATCH_NORMALIZED
+
+        if (
+            len(request_inputs) > 1
+            and str(sampled.datatype) == _BYTES_DATATYPE
+            and normalized
+        ):
+            all_params[_BATCH_NORMALIZED] = True
+
         parameters = Parameters(**all_params) if all_params else None
 
         # TODO: What should we do if list is empty?

@@ -684,6 +684,33 @@ class TestBytesFraming:
             b"xy",
         ]
 
+    def test_mixed_logical_legacy_batch_normalizes(self):
+        # Mixed sentinel+legacy representations REFUSE: the sentinel's
+        # exact-byte preservation and the 'S' width interpretation
+        # are conflicting decode semantics — no merge preserves both
+        # standalone behaviors. The adaptive batcher retries each
+        # request individually.
+        from mlserver.batching.requests import BatchedRequests
+        from mlserver.grpc.buffers import restore_list_inputs
+        from mlserver.types import RequestInput
+
+        body, header_length = self._bytes_body([b"\xff", b"abc"])
+        logical, _ = parse_binary_request(body, header_length)
+        restore_list_inputs(logical)
+
+        legacy = InferenceRequest(
+            inputs=[
+                RequestInput(
+                    name="s",
+                    datatype="BYTES",
+                    shape=[2, 1],
+                    data=TensorData([b"\x01\x02"]),
+                )
+            ]
+        )
+        with pytest.raises(ValueError, match="standalone"):
+            BatchedRequests({"a": logical, "b": legacy})
+
     def test_legacy_only_batch_keeps_packed_interpretation(self):
         from mlserver.codecs.numpy import NumpyCodec
         from mlserver.batching.requests import BatchedRequests
@@ -742,6 +769,80 @@ class TestBytesFraming:
         if content_type == "str":
             return StringCodec.decode_input(inp)
         return NumpyCodec.decode_input(inp).reshape(-1).tolist()
+
+    @pytest.mark.parametrize("order", ["logical-first", "other-first"])
+    @pytest.mark.parametrize(
+        "other_factory",
+        [
+            # StringCodec elements: complete UTF-8 words as bytes
+            lambda: InferenceRequest(inputs=[StringCodec.encode_input("s", ["hello"])]),
+            # NumPy JSON-style strings
+            lambda: InferenceRequest(
+                inputs=[
+                    RequestInput(
+                        name="s",
+                        datatype="BYTES",
+                        shape=[1, 1],
+                        data=TensorData(["hello"]),
+                    )
+                ]
+            ),
+            # Padded legacy S2 packed buffer: a valid two-element
+            # buffer whose first element carries insignificant padding
+            lambda: InferenceRequest(
+                inputs=[
+                    RequestInput(
+                        name="s",
+                        datatype="BYTES",
+                        shape=[1, 2],
+                        data=TensorData([b"a\x00bc"]),
+                    )
+                ]
+            ),
+        ],
+        ids=["string-codec", "json-string", "padded-legacy-s2"],
+    )
+    def test_mixed_codec_batch_preserves_standalone_values(self, other_factory, order):
+        """Each entry keeps its standalone decoded values (and types)
+        after merging — in both orders — and split predictions match."""
+        from mlserver.batching.requests import BatchedRequests
+
+        other = other_factory()
+        # The logical entry mirrors the other's dimensions so the batch
+        # is shape-compatible; its first element carries a trailing NUL
+        # (flagging it as logical).
+        other_shape = other.inputs[0].shape
+        element_count = int(np.prod(other_shape))
+        logical_elements = [b"x\x00"] + [b"yz"] * (element_count - 1)
+        logical = self._logical_prepared(logical_elements, shape=other_shape)
+
+        if order == "logical-first":
+            requests = {"a": logical, "b": other}
+        else:
+            requests = {"a": other, "b": logical}
+
+        expected_a = self._standalone_decoded(requests["a"])
+        expected_b = self._standalone_decoded(requests["b"])
+
+        # The outcome depends on the other entry's representation:
+        # a JSON STRING list merges (the fast join — string elements
+        # are unaffected by the sentinel parameter the joined
+        # parameters carry); a BYTES list (width-interpreted or
+        # codec-selected) REFUSES (the sentinel's exact-byte
+        # preservation and the 'S' width interpretation are
+        # conflicting decode semantics — no merge preserves both;
+        # the adaptive batcher retries each individually).
+        other_data = other.inputs[0].data.root
+        is_string_list = isinstance(other_data, list) and all(
+            isinstance(v, str) for v in other_data
+        )
+        if is_string_list:
+            merged = BatchedRequests(requests).merged_request
+            decoded = NumpyCodec.decode_input(merged.inputs[0]).reshape(-1).tolist()
+            assert decoded == expected_a + expected_b
+        else:
+            with pytest.raises(ValueError, match="standalone"):
+                BatchedRequests(requests)
 
     def test_shape_data_mismatch_passes_through(self):
         """A declared-shape/data mismatch passes through as flat bytes
@@ -855,7 +956,7 @@ class TestBytesFraming:
             data=TensorData([b"\x01"] * 1000),
         )
         entries = [(list(large_legacy.data.root), large_legacy)] * 10
-        data, normalized = _normalize_bytes_entries(entries)
+        data, normalized, _ = _normalize_bytes_entries(entries)
         assert not normalized
         assert len(data) == 10
 

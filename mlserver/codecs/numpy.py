@@ -23,7 +23,7 @@ LOGICAL_BYTES_ELEMENTS = "_mlserver_logical_bytes_elements"
 LOGICAL_BYTES_SENTINEL = ("mlserver-internal", "logical-bytes-elements")
 
 
-def _set_logical_elements(request_input: InputOrOutput) -> None:
+def set_logical_elements(request_input: InputOrOutput) -> None:
     """Mark an input as carrying logical (opaque) byte elements.
 
     Used by test fixtures and any internal caller that needs to flag

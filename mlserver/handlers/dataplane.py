@@ -23,6 +23,7 @@ from ..inference_lifetime import (
     inference_cleanup,
     own_inference_task,
 )
+from ..codecs.utils import strip_wire_batch_markers
 from ..context import model_context
 from ..settings import Settings
 from ..registry import MultiModelRegistry
@@ -316,15 +317,24 @@ class DataPlane:
     def _prepare_payload(
         self, payload: InferenceRequest, model: MLModel
     ) -> InferenceRequest:
-        if (model.settings.max_batch_size or model.settings.max_batch_time) and (
-            self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+        # Strip client-supplied batcher normalization markers at the seam
+        # every inference path crosses (state provenance): the batcher
+        # sets the marker only on the MERGED request it constructs below.
+        strip_wire_batch_markers(payload)
+        # Match load_batching's install condition exactly (max_batch_size
+        # > 1 AND max_batch_time > 0): restoring without a batcher would
+        # pay a full tolist() per request on the unbatched path.
+        if (
+            model.settings.max_batch_size > 1
+            and model.settings.max_batch_time > 0
+            and (
+                self._settings.grpc_raw_input_buffers or self._has_array_inputs(payload)
+            )
         ):
             from ..grpc.buffers import restore_list_inputs
 
-            # Batching merges the public list representation. Keep compact
-            # NumPy buffers on the measured unbatched path (gRPC raw input
-            # buffers and REST binary tensors alike), while preserving the
-            # existing batching contract without changing the batcher.
+            # Batching merges the public list representation; keep compact
+            # NumPy buffers on the unbatched path.
             restore_list_inputs(payload)
         if payload.id is None:
             payload.id = generate_uuid()

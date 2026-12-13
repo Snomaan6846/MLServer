@@ -104,10 +104,40 @@ def encode_inference_response(
     return codec.encode_response(model_settings.name, payload, model_version)
 
 
+# The batcher sets this marker on inputs it NORMALIZED for merging (distinct from the
+# parser's byte-preservation sentinel): the implicit NumPy fallback in
+# decode_request_input fires on THIS marker — a standalone binary input keeps its raw
+# TensorData (an unbatched binary input decodes identically), while a MERGED
+# batch input takes the NumPy fallback.
+_BATCH_NORMALIZED = "_mlserver_batch_normalized"
+
+
+def strip_wire_batch_markers(payload: InferenceRequest) -> None:
+    """Remove the batcher's internal normalization marker from every
+    input's parameters.
+
+    The marker is INTERNAL state: only the batcher sets it, below the
+    inference seam, and it must survive the batcher-to-worker
+    serialization — so it travels in Parameters (an extra field).
+    That makes it forgeable from the wire unless the seam strips it:
+    a client sending the key on a STANDALONE input would otherwise
+    make decode_request_input treat it as proof that batching
+    occurred (state provenance, CWE-345). The inference seam
+    (DataPlane payload preparation) calls this before the model —
+    and the batcher sets the marker only AFTER that point, on the
+    merged request it constructs itself.
+    """
+    for request_input in payload.inputs:
+        params = request_input.parameters
+        if params is not None and params.model_extra:
+            params.model_extra.pop(_BATCH_NORMALIZED, None)
+
+
 def decode_request_input(
     request_input: RequestInput,
     metadata_inputs: dict[str, MetadataTensor] = {},
     default_codec: InputCodecLike | None = None,
+    skip_implicit_fallback: bool = False,
 ) -> Any | None:
     """Decode one request input, selecting its codec in the canonical
     order: explicit parameters, model metadata, an EXISTING decoded
@@ -115,7 +145,11 @@ def decode_request_input(
     over the caller's default — re-decoding through a different
     contract would fail where the first decode succeeded), the
     CALLER'S default codec (scoped to this call — its result is
-    returned directly, never cached), then the no-codec None.
+    returned directly, never cached), and only then the sentinel-based
+    NumPy fallback for the batcher's merged BYTES inputs.
+    ``skip_implicit_fallback`` defers that fallback to the request
+    codec (which reads the cached value without consulting its
+    InputCodec — the fallback must not preempt it with an ndarray).
     """
     input_metadata = metadata_inputs.get(request_input.name)
     content_type = _get_content_type(request_input, input_metadata)
@@ -124,6 +158,24 @@ def decode_request_input(
             return get_decoded(request_input)
         if default_codec is not None:
             return default_codec.decode_input(request_input)
+        if skip_implicit_fallback:
+            return None
+        from .numpy import NumpyCodec
+
+        # The implicit NumPy fallback fires ONLY on the BATCHER's
+        # normalization marker and only for a BYTES tensor: a non-BYTES
+        # input carrying the marker (a forged parameter the seam did not
+        # strip) must never take the packed-byte path.
+        params = request_input.parameters
+        if (
+            str(request_input.datatype) == "BYTES"
+            and params is not None
+            and getattr(params, _BATCH_NORMALIZED, None)
+        ):
+            # Return WITHOUT caching: a cached ndarray would make a later
+            # request-codec decode skip its InputCodec.
+            return NumpyCodec.decode_input(request_input)
+        return None
 
     codec = find_input_codec(content_type)
     if codec is None:
@@ -147,9 +199,11 @@ def decode_inference_request(
     metadata_inputs: dict[str, MetadataTensor] = {},
 ) -> Any | None:
     # A request codec (metadata-selected below) OWNS the input
-    # decode: Input-level explicit/metadata selectors still run (an
-    # input selector outranks the request codec) and populate the
-    # cache the request codecs read.
+    # decode: the implicit sentinel fallback must not run first and cache an ndarray
+    # that preempts the request codec's own decoding. Input-level explicit/metadata
+    # selectors still run (an input selector outranks the request codec) and populate
+    # the cache the request codecs read; the fallback's conversion is neither cached nor
+    # returned here.
     request_content_type = _get_content_type(inference_request, model_settings)
     request_codec = (
         find_request_codec(request_content_type)
@@ -157,7 +211,9 @@ def decode_inference_request(
         else None
     )
     for request_input in inference_request.inputs:
-        decode_request_input(request_input, metadata_inputs)
+        decode_request_input(
+            request_input, metadata_inputs, skip_implicit_fallback=True
+        )
 
     if request_codec is not None:
         decoded_payload = request_codec.decode_request(inference_request)

@@ -1,9 +1,11 @@
 import pytest
 import uuid
 
+import numpy as np
+
 from mlserver.errors import ModelNotReady
 from mlserver.settings import ModelSettings, ModelParameters
-from mlserver.types import MetadataTensor, TensorData
+from mlserver.types import MetadataTensor
 
 from ..fixtures import SumModel
 
@@ -287,7 +289,7 @@ async def test_infer(data_plane, sum_model, inference_request):
     )
 
     assert len(prediction.outputs) == 1
-    assert prediction.outputs[0].data == TensorData(root=[6])
+    np.testing.assert_array_equal(prediction.outputs[0].data.root, [6])
 
 
 async def test_infer_stream(data_plane, text_stream_model, generate_request):
@@ -399,3 +401,50 @@ async def test_runtimes_handler_returns_correct_type(data_plane):
     response = await data_plane.runtimes()
 
     assert isinstance(response, RuntimeSecurityResponse)
+
+
+@pytest.mark.parametrize(
+    "max_batch_size, max_batch_time, restored",
+    [
+        # Batcher installed (load_batching's condition): restore to
+        # the public list representation the batcher merges.
+        (8, 0.1, True),
+        # No batcher: max_batch_time=0 only warns in load_batching —
+        # restoring anyway paid a tolist() per request with nothing
+        # to merge into.
+        (8, 0, False),
+        # No batcher: max_batch_size <= 1 never installs one.
+        (1, 0.1, False),
+        (0, 0.1, False),
+    ],
+)
+async def test_prepare_payload_restores_only_when_batcher_installed(
+    data_plane, max_batch_size, max_batch_time, restored
+):
+    """The restore gate must match load_batching's install condition
+    exactly: ndarray roots are restored to lists only when a batcher
+    will actually merge them."""
+    from mlserver.types import InferenceRequest, RequestInput, TensorData
+
+    payload = InferenceRequest(
+        inputs=[
+            RequestInput(
+                name="input-0",
+                datatype="FP32",
+                shape=[2],
+                data=TensorData.model_construct(
+                    root=np.array([1.0, 2.0], dtype=np.float32)
+                ),
+            )
+        ]
+    )
+    model = SumModel(
+        ModelSettings(
+            name="batching-gate-model",
+            implementation=SumModel,
+            max_batch_size=max_batch_size,
+            max_batch_time=max_batch_time,
+        )
+    )
+    prepared = data_plane._prepare_payload(payload, model)
+    assert isinstance(prepared.inputs[0].data.root, list) == restored

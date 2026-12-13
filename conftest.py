@@ -55,6 +55,8 @@ TEST_ONLY_EXTRA_IMPLEMENTATIONS = {
     "tests.fixtures.NdarrayMetadataEchoModel",
     "tests.fixtures.DatetimeEchoModel",
     "tests.fixtures.ExoticEchoModel",
+    "tests.fixtures.DecodeEchoModel",
+    "tests.fixtures.BatchAwareModel",
     "tests.fixtures.ErrorModel",
     "tests.fixtures.EnvModel",
     "tests.fixtures.EchoModel",
