@@ -161,6 +161,13 @@ def _to_ndarray(input_or_output: InputOrOutput) -> np.ndarray:
     return np.array(data, dtype)
 
 
+# The ndarray-native response pipeline runs at EVERY topology: the mode-aware TensorData
+# serializer (python mode keeps the array, float32 widened to float64) plus orjson's
+# OPT_SERIALIZE_NUMPY render eliminate the Python element list entirely — no
+# materialisation work to relocate between processes. Byte-identity with the list path
+# is verified by the wire fixtures.
+
+
 # Below this payload size the wire root degrades to the element list —
 # the same per-tensor line as vLLM V1's VLLM_MSGPACK_ZERO_COPY_THRESHOLD (256B).
 _WIRE_SMALL_TENSOR_BYTES: int = 256

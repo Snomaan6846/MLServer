@@ -596,8 +596,9 @@ def test_encode_output_zero_dimension_array():
 
 def test_encode_output_keeps_ndarray_at_every_topology():
     """The pipeline invariant: ndarray payloads flow at every topology
-    above the small-tensor threshold — there is no materialisation
-    work left to gate.
+    above the small-tensor threshold — the mode-aware TensorData
+    serializer + orjson OPT_SERIALIZE_NUMPY eliminate the Python
+    element list, so there is no materialisation work left to gate.
     Pinned by asserting the root stays an ndarray with its values
     intact (no list materialisation anywhere)."""
     payload = np.array([[1.5, 2.5], [3.5, 4.5]] * 20, dtype=np.float32)
@@ -628,7 +629,9 @@ def test_encode_output_wire_matches_list_representation(
     TensorData serializer — FP32 widens to float64 before orjson),
     the ndarray root renders the same JSON bytes as the equivalent
     Python-list representation — the byte-compatibility guarantee of
-    the buffer-native pipeline; integer values render identically in
+    the buffer-native pipeline. A raw ndarray handed to orjson would
+    bypass the widening entirely (orjson renders float32 arrays by
+    shortest round-trip), and integer values render identically in
     every form — 0.1 is the distinguishing value."""
     from mlserver.codecs.json import encode_to_json_bytes
     from mlserver.types import TensorData
@@ -645,7 +648,7 @@ def test_encode_output_wire_matches_list_representation(
     list_bytes = encode_to_json_bytes({"data": nd_root.tolist()})
     assert nd_bytes == list_bytes
     # the comparison is meaningful: the two forms differ for FP32
-    # when the widening is bypassed
+    # when the widening is bypassed (orjson's shortest float32 repr)
     if dtype == np.float32:
         assert b"0.10000000149011612" in nd_bytes
 

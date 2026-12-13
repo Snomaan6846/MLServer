@@ -76,7 +76,9 @@ def create_app(
             json_infer = RawEndpoints(data_plane).infer
 
         binary_infer = BinaryTensorEndpoints(
-            data_plane, json_infer=json_infer, worker_binary=settings.rest_worker_binary
+            data_plane,
+            json_infer=json_infer,
+            worker_binary=settings.rest_worker_binary,
         ).infer
 
         async def infer_with_binary(
@@ -153,15 +155,20 @@ def create_app(
             openapi_extra=inference_openapi,
         ),
         # Model generate
+        # response_model keeps the declared response schema in
+        # OpenAPI (the handler returns a pre-encoded Response, which
+        # FastAPI serves as-is — the model only documents the route).
         inference_route(
             "/v2/models/{model_name}/generate",
             endpoints.infer,
             methods=["POST"],
+            response_model=InferenceResponse,
         ),
         inference_route(
             "/v2/models/{model_name}/versions/{model_version}/generate",
             endpoints.infer,
             methods=["POST"],
+            response_model=InferenceResponse,
         ),
         # Model infer_stream
         inference_route(

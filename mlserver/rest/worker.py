@@ -17,7 +17,7 @@ from typing import Any, TYPE_CHECKING
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -28,13 +28,16 @@ from ..types import InferenceRequest, InferenceResponse
 from ..utils import extract_headers, insert_headers
 
 from .binary import is_binary_request
+from .utils import (
+    response_adapter,
+    encode_inference_response_bytes,
+)
 
 if TYPE_CHECKING:
     from ..parallel.messages import ModelRequestMessage, ModelResponseMessage
     from ..parallel.worker import Worker
 
 RAW_INFER_METHOD = "__mlserver_rest_worker_infer__"
-_RESPONSE_ADAPTER: TypeAdapter[InferenceResponse] = TypeAdapter(InferenceResponse)
 _CONVERSION_DURATION_ATTR = "_rest_conversion_duration"
 _INFERENCE_SUCCEEDED_ATTR = "_rest_inference_succeeded"
 
@@ -80,7 +83,8 @@ def _json_content(headers: dict[str, str]) -> bool:
 
 
 def parse_body(body: bytes, json_content: bool = True) -> InferenceRequest | RawReply:
-    """Use the existing JSON-object/schema path and FastAPI error locations."""
+    """Validate raw body bytes into an InferenceRequest; errors mirror
+    FastAPI's body-validation detail shape (loc prefixed with `body`)."""
     if not body:
         return _missing_body()
     decoded: Any = body
@@ -115,11 +119,10 @@ def parse_body(body: bytes, json_content: bool = True) -> InferenceRequest | Raw
 
 def encode_response(response: InferenceResponse) -> bytes:
     """Apply the same validated schema and serialization flags as REST."""
-    checked = _RESPONSE_ADAPTER.validate_python(response, from_attributes=True)
-    content = _RESPONSE_ADAPTER.dump_python(
-        checked, mode="json", by_alias=True, exclude_unset=True, exclude_none=True
-    )
-    return encode_to_json_bytes(content)
+    checked = response_adapter.validate_python(response, from_attributes=True)
+    # The SAME serializer as the endpoint: python-mode dump (ndarray roots to orjson's
+    # OPT_SERIALIZE_NUMPY) with the metadata's JSON-mode scalar conversion.
+    return encode_inference_response_bytes(checked)
 
 
 def _parse_worker_binary(

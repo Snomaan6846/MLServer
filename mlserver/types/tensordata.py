@@ -15,7 +15,7 @@ Not part of the public API — use ``mlserver.types.TensorData``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, TypeGuard
 
 from pydantic import RootModel as _RootModelProxy
 
@@ -25,19 +25,35 @@ from numpy import (
     array_equal,
     asanyarray,
     asarray,
+    ascontiguousarray,
     complexfloating,
+    dtype,
     floating,
     generic,
     isnan,
     issubdtype,
     ma,
     ndarray,
+    require,
 )
 
+# dtype equality is a C-level identity check (no name-computation):
+# the float32 gate in the native render path compares against this
+# constant.
+_FLOAT32_DTYPE = dtype("float32")
+
+# Memoized eligibility / wire-dtype bits, keyed by dtype (hashable, pure
+# functions of the dtype object): the first root of each dtype pays the
+# computation, every subsequent request a dict hit. The wire-dtype gate,
+# unlike eligibility, accepts ndarray subclasses.
+_ELIGIBILITY: dict = {}
+_WIRE_DTYPE: dict = {}
+
+# The wire dtypes orjson renders natively.
 # The canonical protocol-datatype → numpy-name mapping. One definition
 # for the entire codebase: the codec module imports this (never the
 # other way around — the codec depends on the types package, not vice
-# versa).
+# versa) and this module derives the native-render allowlist below.
 _DATATYPE_NUMPY_NAMES: dict = {
     Datatype.BOOL: "bool",
     Datatype.UINT8: "uint8",
@@ -53,6 +69,16 @@ _DATATYPE_NUMPY_NAMES: dict = {
     Datatype.FP64: "float64",
     Datatype.BYTES: "bytes",
 }
+
+# The subset of datatypes whose numpy names orjson's OPT_SERIALIZE_NUMPY
+# renders natively: every numeric datatype EXCEPT FP16 (orjson's Rust
+# core does not support half-precision) and BYTES (not a numeric
+# tensor). Derived from the canonical mapping above.
+_NATIVE_WIRE_DTYPES = frozenset(
+    name
+    for datatype, name in _DATATYPE_NUMPY_NAMES.items()
+    if datatype not in (Datatype.FP16, Datatype.BYTES)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -279,33 +305,121 @@ def keep_ndarray_root(value: Any, handler: Callable[..., Any]) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Native render eligibility and buffer preparation (serving hot path)
+
+
+def is_native_eligible(root) -> TypeGuard[ndarray]:
+    """Whether the native render returns the ndarray buffer (True) or
+    falls to the list path (False): the dtype allowlist orjson renders
+    natively, with masked arrays and non-base-class instances excluded.
+    Shared by the serializer and the serving path so a non-eligible
+    root is materialised as a list exactly ONCE.
+    """
+    if not isinstance(root, ndarray) or isinstance(root, ma.MaskedArray):
+        return False
+    # EXACT base class: a custom ndarray SUBCLASS can override tolist
+    # with its own conversion semantics — the native buffer render
+    # would read the BASE storage and drop the override's values.
+    if type(root) is not ndarray:
+        return False
+    cached = _ELIGIBILITY.get(root.dtype)
+    if cached is None:
+        cached = root.dtype.name in _NATIVE_WIRE_DTYPES
+        _ELIGIBILITY[root.dtype] = cached
+    return cached
+
+
+def prepare_native_render(data: ndarray) -> ndarray:
+    """The orjson-ready buffer for a native-eligible ndarray root: the
+    ONE implementation shared by the pydantic serializer and the REST
+    renderer's direct call. Assumes the caller gated on
+    is_native_eligible; re-verifies the cheap structural gates.
+    """
+    flat = data.reshape(-1)
+    if type(flat) is not ndarray:
+        # orjson accepts only the BASE ndarray class: strip subclasses.
+        flat = flat.view(ndarray)
+    if not flat.dtype.isnative:
+        # orjson raises on non-native endianness: normalize to platform order.
+        flat = flat.astype(flat.dtype.newbyteorder("="))
+    if not flat.flags.c_contiguous:
+        # orjson requires a contiguous C array: copy strided views (e.g. probs[:, 1]).
+        flat = ascontiguousarray(flat)
+    if not flat.flags.aligned:
+        # orjson builds its slice from the data pointer with NO alignment
+        # check — an unaligned native-endian buffer can terminate the serving
+        # process (UB read). require() copies to an aligned buffer.
+        flat = require(flat, requirements=["C", "A"])
+    if flat.dtype.kind == "b" and (flat.view("uint8") > 1).any():
+        # Noncanonical BOOL storage (a uint8 buffer viewed as bool can carry
+        # 2): orjson renders true only for byte 1 — normalize only when a
+        # noncanonical byte exists (canonical arrays keep zero-copy).
+        flat = flat != 0
+    if flat.dtype == _FLOAT32_DTYPE:
+        # The byte-preserving bridge: float32 -> float64 renders
+        # exactly what the tolist path renders.
+        return flat.astype("float64")
+    return flat
+
+
+def is_wire_dtype(data: ndarray) -> bool:
+    """The serializer branch's dtype allowlist: same dtype set as
+    is_native_eligible but WITHOUT the subclass rejection (an ndarray
+    subclass reaching the serializer's native branch is stripped by
+    prepare_native_render's view() after its reshape — preserving the
+    subclass's dimensional rules).
+    """
+    cached = _WIRE_DTYPE.get(data.dtype)
+    if cached is None:
+        cached = data.dtype.name in _NATIVE_WIRE_DTYPES
+        _WIRE_DTYPE[data.dtype] = cached
+    return cached
+
+
+# ---------------------------------------------------------------------------
 # Serialization (the wrap serializer's implementation, called per request)
 
 
 def serialize_root(tensordata_self: Any, handler: Callable[..., Any], info: Any) -> Any:
-    """The TensorData wrap serializer's body: JSON mode keeps the wire
-    behaviour exactly (flat element list, NaN -> None).
+    """The TensorData wrap serializer's body: python-mode ndarray
+    returns are views of the response-owned buffer (the zero-copy
+    render path); JSON mode keeps the wire behaviour exactly
+    (flat element list, NaN -> None).
     """
     data = tensordata_self.root
     if not isinstance(data, ndarray):
         return handler(tensordata_self)
 
     flat = data.reshape(-1)
+    # Index filters (include/exclude) and masked arrays take the list
+    # path: the native branch returns before pydantic's handler can
+    # apply them, and masked entries are None on the wire.
+    if (
+        not info.mode_is_json()
+        and not isinstance(data, ma.MaskedArray)
+        and info.include is None
+        and info.exclude is None
+        and isinstance(info.context, dict)
+        and info.context.get("_mlserver_internal_render")
+    ):
+        # The ndarray fast path is INTERNAL-ONLY: the orjson serving
+        # paths pass the _mlserver_internal_render flag and receive the
+        # zero-copy buffer. Public dumps and SSE take the list path.
+        if is_wire_dtype(data):
+            return prepare_native_render(data)
+        # Non-native dtypes fall through to the list path.
+
     as_list = flat.tolist()
     if flat.dtype.kind in "fc" and isnan(flat).any():
-        from math import isnan as _isnan
 
         def _replace_nan(v):
             if isinstance(v, list):
                 return [_replace_nan(x) for x in v]
-            if v is None:
-                return v
-            if isinstance(v, complex):
-                return v if not (_isnan(v.real) or _isnan(v.imag)) else None
-            try:
-                return v if not _isnan(v) else None
-            except TypeError:
-                return v
+            if v is None or v != v:
+                # Self-inequality is NaN in ANY part of ANY scalar type
+                # (float, complex, extended precision): null is the wire value.
+                return None
+            return v
 
         as_list = _replace_nan(as_list)
     # Route the converted list back through the handler so the caller's

@@ -22,7 +22,11 @@ from ..utils import insert_headers, extract_headers
 
 from .responses import ServerSentEvent
 from .openapi import get_openapi_schema, get_model_schema_uri, get_model_schema
-from .utils import to_status_code
+from .utils import (
+    response_adapter,
+    encode_inference_response_bytes,
+    to_status_code,
+)
 
 
 class Endpoints:
@@ -97,24 +101,50 @@ class Endpoints:
     async def infer(
         self,
         raw_request: Request,
-        raw_response: Response,
         payload: InferenceRequest,
         model_name: str,
         model_version: str | None = None,
-    ) -> InferenceResponse:
-
+    ) -> Response:
+        # Pre-encoded unary response: returning a Response skips
+        # FastAPI's response_model serialization, so the python-mode
+        # model_dump renders the ndarray root straight from the buffer
+        # (no tolist, no object-tree walk; byte-identical output pinned
+        # by the wire-identity suite). CloudEvents response headers
+        # move onto the returned Response — the injected raw_response
+        # is ignored when a Response is returned.
+        # (A comment, NOT a docstring: FastAPI promotes endpoint
+        # docstrings into the OpenAPI operation description — internal
+        # implementation language must not leak to API clients.)
         request_headers = dict(raw_request.headers)
         insert_headers(payload, request_headers)
 
         inference_response = await self._data_plane.infer(
             payload, model_name, model_version
         )
-        response_headers = extract_headers(inference_response)
 
+        # FastAPI's response_model validation is gone (a Response
+        # return skips it): exact InferenceResponse short-circuits;
+        # duck-typed responses go through the schema adapter
+        # (nested tensors unvalidated — revalidate_instances='never').
+        checked = (
+            inference_response
+            if type(inference_response) is InferenceResponse
+            else response_adapter.validate_python(
+                inference_response, from_attributes=True
+            )
+        )
+
+        # Extract-and-clear transport headers BEFORE serialization:
+        # extract_headers mutates parameters.headers — serializing
+        # first would leak request headers (x-*, Ce-*) into the body.
+        response_headers = extract_headers(checked)
+
+        content = encode_inference_response_bytes(checked)
+        response = Response(content=content, media_type="application/json")
         if response_headers:
-            raw_response.headers.update(response_headers)
+            response.headers.update(response_headers)
 
-        return inference_response
+        return response
 
     async def infer_stream(
         self,
