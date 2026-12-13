@@ -95,6 +95,10 @@ class AdaptiveBatcher:
         self._async_responses: dict[str, Future[InferenceResponse]] = {}
         self._request_uses: dict[str, InferenceUses] = {}
         self._queued_releases: dict[str, Callable[[], None]] = {}
+        # Per-request compact_floats at enqueue time — the batch
+        # collector task inherits the starter's context, so co-batched
+        # requests' overrides are invisible without this save.
+        self._request_compact: dict[str, bool] = {}
         self._batching_task = None
         metrics.register("batch_request_queue", "counter of request queue batch size")
 
@@ -169,6 +173,13 @@ class AdaptiveBatcher:
         async_response = loop.create_future()
         self._async_responses[internal_id] = async_response
         self._request_uses[internal_id] = current_inference_uses()
+        # Save this request's compact_floats at enqueue time — the
+        # collector task inherits the starter request's ContextVar, so
+        # co-batched overrides are invisible without this snapshot.
+        from ..codecs.json import json_compact_floats_enabled
+
+        self._request_compact[internal_id] = json_compact_floats_enabled()
+
         return internal_id, async_response
 
     def _batch_queue_monitor(self):
@@ -185,6 +196,7 @@ class AdaptiveBatcher:
         finally:
             self._async_responses.pop(internal_id, None)
             self._request_uses.pop(internal_id, None)
+            self._request_compact.pop(internal_id, None)
 
     def _start_batcher_if_needed(self):
         if self._batching_task is not None:
@@ -241,9 +253,27 @@ class AdaptiveBatcher:
             for internal_id in batched.inference_requests
             for use in self._request_uses.get(internal_id, ())
         )
+        # If ANY co-batched request needs compact rendering, preserve
+        # the FP32 ndarray root for the whole batch (the size gate
+        # reads the ContextVar); each renderer applies its own setting
+        # at the wire boundary.
+        compact_any = any(
+            self._request_compact.get(internal_id, False)
+            for internal_id in batched.inference_requests.keys()
+        )
         with use_inference(uses):
+            if compact_any:
+                from ..codecs.json import json_compact_floats_scope
+
+                async def _predict_with_compact():
+                    with json_compact_floats_scope(True):
+                        return await self._predict_fn(batched.merged_request)
+
+                predict_coro = _predict_with_compact()
+            else:
+                predict_coro = self._predict_fn(batched.merged_request)
             task = schedule_with_callback(
-                self._predict_fn(batched.merged_request),
+                predict_coro,
                 partial(self._predict_callback, batched),
             )
             own_inference_task(task)

@@ -1,6 +1,7 @@
 import numpy as np
 
 from ..errors import InferenceError
+from .json import json_compact_floats_enabled
 
 from functools import lru_cache
 
@@ -179,7 +180,8 @@ def _encode_data(data: np.ndarray, datatype: Datatype) -> Any:
     BYTES declarations keep their element forms; non-BYTES keep the
     ndarray (flat, detached, NaN-canonicalised) above
     ``_WIRE_SMALL_TENSOR_BYTES``, and degrade to the plain element
-    list below it. A non-base ndarray subclass always
+    list below it (FP32 exception: the compact-floats opt-in keeps
+    the ndarray for any size). A non-base ndarray subclass always
     takes the tolist conversion.
     """
     if datatype == Datatype.BYTES:
@@ -230,7 +232,25 @@ def _encode_data(data: np.ndarray, datatype: Datatype) -> Any:
             # TestBufferMutation.test_nan_payload_does_not_mutate_source.
             flat[nan_mask] = np.nan
     if flat.nbytes <= _WIRE_SMALL_TENSOR_BYTES:
-        return flat.tolist()
+        if flat.dtype != np.float32:
+            # The documented contract scopes the compact feature to FP32:
+            # "applies to NumPy-backed FP32 tensor data." Non-FP32 dtypes
+            # have no compact rendering — list conversion is always the
+            # cheaper IPC representation regardless of the flag.
+            return flat.tolist()
+        # The compact-FP32 opt-in requires the ndarray root: orjson's
+        # OPT_SERIALIZE_NUMPY writes the shortest float32 round-trip repr
+        # from the base-class buffer, while a tolist'd root holds Python
+        # floats (widened — the default mode's byte-preserving form).
+        # In shared adaptive-batch mode, the ContextVar reflects the
+        # request that started the collector task. The AdaptiveBatcher
+        # saves each request's compact state at enqueue time and scopes
+        # the override around the batch prediction — if ANY co-batched
+        # request needs compact, the ndarray root is preserved for the
+        # whole batch; each response renderer applies its own setting
+        # at the wire boundary.
+        if not json_compact_floats_enabled():
+            return flat.tolist()
     return flat
 
 

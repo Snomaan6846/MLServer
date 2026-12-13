@@ -1045,6 +1045,320 @@ async def test_infer_response_wire_identical_across_serving_paths(
     assert data[4] == 0.10000000149011612, "the widened float32 form"
 
 
+async def test_infer_compact_floats_identical_across_serving_paths(
+    tmp_path, prometheus_registry, monkeypatch
+):
+    # The worker-delegated leg uses the ZeroMQ transport.
+    """The compact-floats opt-in must render identically on every
+    serializer path: the standard endpoint renderer, the rest_worker_json
+    renderer through RawEndpoints' local fallback, and the worker-
+    delegated leg (a pooled model over the transport) — one serializer
+    (utils.encode_inference_response_bytes), no variations. The
+    rest_worker_json paths render through rest/worker.py's
+    encode_response; a JSON-mode adapter dump there would widen FP32
+    tensors to element lists before encoding, making the flag inert
+    on those paths."""
+    from prometheus_client import REGISTRY
+
+    import orjson
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.parallel import InferencePoolRegistry
+    from mlserver.registry import MultiModelRegistry
+    from mlserver.handlers import ModelRepositoryHandlers
+    from mlserver.repository import SchemalessModelRepository
+    from mlserver.rest import RESTServer
+    from mlserver.settings import Settings, ModelSettings
+    from tests.metrics.utils import unregister_metrics
+
+    payload = {
+        "inputs": [
+            {
+                "name": "input-0",
+                "shape": [1, 3],
+                "datatype": "FP32",
+                "data": [1.1, 2.2, 3.3],
+            }
+        ]
+    }
+
+    async def render(pool_workers: int, tmp_path) -> tuple[bytes, list, bool]:
+        unregister_metrics(REGISTRY)
+        settings = Settings(
+            rest_worker_json=True,
+            rest_json_compact_floats=True,
+            parallel_workers=pool_workers,
+            parallel_inference_transport="zmq",
+            metrics_endpoint="",
+            # see test_infer_response_wire_identical_across_serving_paths
+            parallel_workers_timeout=30,
+        )
+        pool_registry = InferencePoolRegistry(settings)
+        try:
+            await pool_registry.start()
+        except Exception as startup_error:
+            try:
+                await pool_registry.close()
+            except Exception:
+                pass
+            raise startup_error
+        # Spy on the raw renderer: the compact token alone cannot
+        # distinguish the standard endpoint from the raw-local path
+        import mlserver.rest.worker as worker_module
+
+        raw_renders: list[int] = []
+        original_encode = worker_module.encode_response
+
+        def _spy_encode(response):
+            raw_renders.append(1)
+            return original_encode(response)
+
+        monkeypatch.setattr(worker_module, "encode_response", _spy_encode)
+        try:
+            model_registry = MultiModelRegistry(
+                on_model_load=[pool_registry.load_model],
+                on_model_unload=[pool_registry.unload_model],
+                model_initialiser=pool_registry.model_initialiser,
+            )
+            data_plane = DataPlane(settings=settings, model_registry=model_registry)
+            data_plane.startup_complete()
+            repo_handlers = ModelRepositoryHandlers(
+                repository=SchemalessModelRepository(str(tmp_path)),
+                model_registry=model_registry,
+            )
+            server = RESTServer(
+                settings,
+                data_plane=data_plane,
+                model_repository_handlers=repo_handlers,
+            )
+            model_settings = ModelSettings(
+                name="fp32-echo-model", implementation=FP32EchoModel
+            )
+            await model_registry.load(model_settings)
+            # Unload protection starts IMMEDIATELY after load — a
+            # failure in get_model, the assertion, or the spy must
+            # still trigger the unload (pool close runs in the outer
+            # finally below)
+            try:
+                dispatched: list = []
+                if pool_workers > 0:
+                    # Prove the pooled leg actually reaches a WORKER
+                    # through the raw method: two workers alone do not
+                    # show the worker encoded the response (the raw
+                    # route can fall back to local rendering while
+                    # prediction still runs in the pool).
+                    pooled_model = await model_registry.get_model(model_settings.name)
+                    assert isinstance(pooled_model, ParallelModel), (
+                        "the pooled leg's model was not pooled — the "
+                        "local fallback rendered the response"
+                    )
+                    original_dispatch = pooled_model._dispatcher.dispatch_request
+
+                    async def _spy_dispatch(message):
+                        dispatched.append(message.method_name)
+                        return await original_dispatch(message)
+
+                    monkeypatch.setattr(
+                        pooled_model._dispatcher,
+                        "dispatch_request",
+                        _spy_dispatch,
+                    )
+                async with AsyncClient(
+                    app=server._app, base_url="http://test"
+                ) as client:
+                    response = await client.post(
+                        "/v2/models/fp32-echo-model/infer", json=payload
+                    )
+                    assert response.status_code == 200, response.text
+                    # The ORIGINAL bytes: parsing would normalise
+                    # byte-level differences (1.10 and 1.1 decode to
+                    # the same float).
+                    return response.content, dispatched, bool(raw_renders)
+            finally:
+                await model_registry.unload(model_settings.name)
+        finally:
+            # Outer finally: pool closure must run even if setup or the
+            # model load raises — a failure there would otherwise leak
+            # workers and the installed signal handler.
+            await pool_registry.close()
+
+    from tests.fixtures import FP32EchoModel
+
+    # Save the incoming flag: the app factory now applies it from the
+    # settings (each leg's Settings carries rest_json_compact_floats
+    # — the embedder path this test verifies), and force-disabling on
+    # cleanup would flip the setting for every later test.
+    incoming_compact = json_compact_floats_enabled()
+    try:
+        bodies = {}
+        # Leg 1: the endpoint renderer — pin the standard endpoint
+        # explicitly (rest_worker_json defaults can select RawEndpoints
+        # from the host environment, making both legs raw-local)
+        unregister_metrics(REGISTRY)
+        settings = Settings(
+            rest_json_compact_floats=True,
+            rest_worker_json=False,
+            rest_binary_tensor=False,
+            metrics_endpoint="",
+        )
+        model_registry = MultiModelRegistry()
+        data_plane = DataPlane(settings=settings, model_registry=model_registry)
+        data_plane.startup_complete()
+        repo_handlers = ModelRepositoryHandlers(
+            repository=SchemalessModelRepository(str(tmp_path)),
+            model_registry=model_registry,
+        )
+        server = RESTServer(
+            settings,
+            data_plane=data_plane,
+            model_repository_handlers=repo_handlers,
+        )
+        model_settings = ModelSettings(
+            name="fp32-echo-model", implementation=FP32EchoModel
+        )
+        await model_registry.load(model_settings)
+        try:
+            async with AsyncClient(app=server._app, base_url="http://test") as client:
+                response = await client.post(
+                    "/v2/models/fp32-echo-model/infer", json=payload
+                )
+                assert response.status_code == 200, response.text
+                bodies["endpoint"] = response.content
+        finally:
+            await model_registry.unload(model_settings.name)
+
+        # Leg 2: rest_worker_json renderer, local fallback (no pooling)
+        # — must render through the RAW renderer (RawEndpoints), not
+        # the standard endpoint (the compact token alone cannot
+        # distinguish the two)
+        local_bytes, _, raw_used = await render(pool_workers=0, tmp_path=tmp_path)
+        bodies["worker_local"] = local_bytes
+        assert raw_used, (
+            "the local leg did not render through the raw renderer — "
+            "route registration may have selected the standard endpoint"
+        )
+        # Leg 3: rest_worker_json renderer, worker-delegated (pooled)
+        content, dispatched, _ = await render(pool_workers=2, tmp_path=tmp_path)
+        bodies["worker_delegated"] = content
+        from mlserver.rest.worker import RAW_INFER_METHOD
+
+        assert dispatched == [RAW_INFER_METHOD], (
+            f"the pooled compact leg dispatched {dispatched} — the "
+            "worker-side renderer never encoded the response"
+        )
+    finally:
+        set_json_compact_floats(incoming_compact)
+
+    # The original bytes first: orjson's shortest float32 round-trip
+    # text for these values. A parsed comparison cannot catch a path
+    # emitting a non-shortest representation (1.10 == 1.1 as floats).
+    expected_data = b'"data":[1.1,2.2,3.3]'
+    for path, raw in bodies.items():
+        assert expected_data in raw, (
+            f"the {path} path did not render compact FP32 bytes: "
+            f"{raw!r} — expected the shortest-representation token "
+            f"{expected_data!r}"
+        )
+    compact = [1.1, 2.2, 3.3]
+    for path, raw in bodies.items():
+        data = orjson.loads(raw)["outputs"][0]["data"]
+        assert data == compact, (
+            f"the {path} path did not render compact FP32: {data} — "
+            "compact-floats is inert on a serializer path "
+            "(a JSON-mode dump widened the tensor before encoding)"
+        )
+
+
+async def test_compact_floats_per_app_scoping(
+    data_plane: DataPlane,
+    model_repository_handlers,
+    inference_request: InferenceRequest,
+    sum_model: MLModel,
+    mocker: MockerFixture,
+):
+    """The compact-floats opt-in is per-app: two apps in one process
+    with different settings each render their own FP32 form — an
+    embedder building a second app with a different setting does not
+    change the first app's output."""
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.app import create_app
+    from mlserver.settings import Settings
+
+    incoming = json_compact_floats_enabled()
+    try:
+        set_json_compact_floats(False)  # process default
+
+        async def echo_1_1(payload):
+            from mlserver.types import InferenceResponse, ResponseOutput, TensorData
+            import numpy as np
+
+            return InferenceResponse(
+                model_name=sum_model.name,
+                outputs=[
+                    ResponseOutput(
+                        name="out",
+                        datatype="FP32",
+                        shape=[1],
+                        data=TensorData(root=np.array([1.1], dtype=np.float32)),
+                    )
+                ],
+            )
+
+        lookup = mocker.AsyncMock(return_value=sum_model)
+        with mocker.patch.object(
+            sum_model, "predict", mocker.AsyncMock(side_effect=echo_1_1)
+        ):
+            with mocker.patch.object(data_plane._model_registry, "get_model", lookup):
+                # BOTH apps are created before any request is made: the
+                # second app's construction must not change the first
+                # app's output (each app's endpoints carry their own
+                # setting; nothing leaks at construction time).
+                apps = {}
+                for compact in (True, False):
+                    settings = Settings(
+                        rest_json_compact_floats=compact,
+                        rest_worker_json=False,
+                        rest_binary_tensor=False,
+                        metrics_endpoint="",
+                    )
+                    apps[compact] = create_app(
+                        settings, data_plane, model_repository_handlers
+                    )
+
+                # compact app AFTER the non-compact app was built, and
+                # again after both — order-independent per-app output
+                for compact in (True, False, True):
+                    async with AsyncClient(
+                        app=apps[compact], base_url="http://test"
+                    ) as client:
+                        resp = await client.post(
+                            "/v2/models/sum-model/infer",
+                            json=inference_request.model_dump(),
+                        )
+                    assert resp.status_code == 200, resp.text
+                    if compact:
+                        assert b'"data":[1.1]' in resp.content, (
+                            f"compact app rendered the widened form: "
+                            f"{resp.content[-40:]!r}"
+                        )
+                    else:
+                        assert b"1.100000023841858" in resp.content, (
+                            f"non-compact app rendered the compact form: "
+                            f"{resp.content[-40:]!r}"
+                        )
+
+        # The process default is unchanged (the handler's reset restores it)
+        assert not json_compact_floats_enabled()
+    finally:
+        set_json_compact_floats(incoming)
+
+
 def test_generate_routes_keep_openapi_response_schema(
     data_plane: DataPlane, model_repository_handlers
 ):
@@ -1172,3 +1486,160 @@ async def test_model_content_type_cannot_relabel_json_response(
     assert response.headers["content-length"] != "999"
     # application headers pass through
     assert response.headers.get("x-model-header") == "passes-through"
+
+
+async def test_compact_floats_two_apps_share_one_worker(
+    data_plane: DataPlane,
+    model_repository_handlers,
+    inference_request: InferenceRequest,
+    sum_model: MLModel,
+    mocker: MockerFixture,
+):
+    """Two apps with OPPOSITE compact-floats settings, both created
+    BEFORE any request, sharing ONE worker pool through the
+    rest_worker_json dispatch: each app's FP32 output honours its own
+    setting — the dispatch forwards the app's setting with the
+    request and the worker scopes its render, so an app that disabled
+    compact output never receives compact text because another app
+    enabled it."""
+    from mlserver.codecs.json import set_json_compact_floats
+    from mlserver.parallel.model import ParallelModel
+    from mlserver.rest.app import create_app
+    from mlserver.settings import Settings
+    from mlserver.types import InferenceResponse, ResponseOutput, TensorData
+
+    async def echo_fp32(payload):
+        import numpy as np
+
+        return InferenceResponse(
+            model_name=sum_model.name,
+            outputs=[
+                ResponseOutput(
+                    name="out",
+                    datatype="FP32",
+                    shape=[1],
+                    data=TensorData(root=np.array([1.1], dtype=np.float32)),
+                )
+            ],
+        )
+
+    # ONE shared worker pool: both apps' models dispatch through the
+    # same ParallelModel dispatcher. The dispatcher RECORDS every
+    # dispatch (the assertions below) and renders the reply the way
+    # the worker does — honouring the FORWARDED compact flag, so the
+    # byte checks fail if the forwarding breaks.
+    from types import SimpleNamespace
+
+    from mlserver.codecs.json import encode_to_json_bytes
+    from mlserver.rest.worker import RAW_INFER_METHOD, RawReply
+
+    dispatched = []
+
+    async def dispatch_request(message):
+        dispatched.append(message)
+        from mlserver.codecs.json import (
+            json_compact_floats_enabled,
+            set_json_compact_floats,
+        )
+
+        # the WORKER's render: the forwarded flag scopes the render
+        # (process_raw_request reads the envelope field)
+        saved = json_compact_floats_enabled()
+        set_json_compact_floats(message.compact_floats)
+        try:
+            response = await echo_fp32(None)
+            body = encode_to_json_bytes(
+                response.model_dump(
+                    exclude_unset=True,
+                    context={"_mlserver_internal_render": True},
+                ),
+                # the vetted internal render: the worker's actual
+                # path passes native_numpy=True through
+                # encode_inference_response_bytes
+                native_numpy=True,
+            )
+        finally:
+            set_json_compact_floats(saved)
+        return SimpleNamespace(
+            return_value=RawReply(
+                body=body,
+                headers={"content-type": "application/json"},
+                worker_pid=-1,
+            )
+        )
+
+    dispatcher = mocker.Mock()
+    dispatcher.dispatch_request = dispatch_request
+    shared_model = ParallelModel(sum_model, dispatcher)
+    shared_model.ready = True
+    # Batching disabled on the ParallelModel: the raw endpoint's
+    # dispatch condition (isinstance ParallelModel AND no batching)
+    # routes the requests to the WORKER — a batcher-equipped model
+    # would take the local path and never exercise the forwarding
+    shared_model._settings = sum_model.settings.model_copy(
+        update={"max_batch_size": 0, "max_batch_time": 0.0}
+    )
+
+    async def shared_predict(payload):
+        return await echo_fp32(payload)
+
+    mocker.patch.object(
+        sum_model, "predict", mocker.AsyncMock(side_effect=shared_predict)
+    )
+    lookup = mocker.AsyncMock(return_value=shared_model)
+    with mocker.patch.object(data_plane._model_registry, "get_model", lookup):
+        from mlserver.codecs.json import json_compact_floats_enabled
+
+        # save the incoming process default and restore it on exit —
+        # the per-request override does NOT change the process
+        # default, so a leak here would flip every later test
+        # that reads the default without setting it
+        saved_compact_default = json_compact_floats_enabled()
+        set_json_compact_floats(False)  # process default
+        try:
+            apps = {}
+            for compact in (True, False):
+                settings = Settings(
+                    rest_json_compact_floats=compact,
+                    rest_worker_json=True,
+                    rest_binary_tensor=False,
+                    metrics_endpoint="",
+                )
+                apps[compact] = create_app(
+                    settings, data_plane, model_repository_handlers
+                )
+            # BOTH apps exist before any request is made
+
+            # the compact app's request: compact text
+            async with AsyncClient(app=apps[True], base_url="http://test") as client:
+                resp = await client.post(
+                    "/v2/models/sum-model/infer",
+                    json=inference_request.model_dump(),
+                )
+            assert resp.status_code == 200, resp.text
+            assert b'"data":[1.1]' in resp.content, resp.content[-40:]
+
+            # the non-compact app's request (same worker, same model):
+            # widened text — the other app's setting must not leak
+            async with AsyncClient(app=apps[False], base_url="http://test") as client:
+                resp = await client.post(
+                    "/v2/models/sum-model/infer",
+                    json=inference_request.model_dump(),
+                )
+            assert resp.status_code == 200, resp.text
+            assert b"1.100000023841858" in resp.content, resp.content[-40:]
+        finally:
+            set_json_compact_floats(saved_compact_default)
+
+    # the process default was restored — the leak guard (the
+    # per-request override never touches it)
+    assert json_compact_floats_enabled() == saved_compact_default
+
+    # BOTH requests dispatched through the shared worker (not the
+    # local path), each carrying ITS app's compact flag
+    assert len(dispatched) == 2, [m.method_name for m in dispatched]
+    assert all(m.method_name == RAW_INFER_METHOD for m in dispatched), [
+        m.method_name for m in dispatched
+    ]
+    assert dispatched[0].compact_floats is True, dispatched[0].method_kwargs
+    assert dispatched[1].compact_floats is False, dispatched[1].method_kwargs

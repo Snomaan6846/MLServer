@@ -28,6 +28,10 @@ class ModelRequestMessage(Message):
     method_name: str
     method_args: list[Any] = []
     method_kwargs: dict[str, Any] = {}
+    # The frontend's compact_floats setting, on the envelope (not in
+    # method_kwargs, which flows verbatim to the model's method) so
+    # the worker's codec can read it.
+    compact_floats: bool | None = None
 
 
 class ModelResponseMessage(Message):

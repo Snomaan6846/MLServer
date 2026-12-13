@@ -623,7 +623,7 @@ def test_encode_output_keeps_ndarray_at_every_topology():
     ],
 )
 def test_encode_output_wire_matches_list_representation(
-    dtype,
+    dtype, monkeypatch: pytest.MonkeyPatch
 ):
     """Wire contract per dtype: through the SERVING path (the
     TensorData serializer — FP32 widens to float64 before orjson),
@@ -633,8 +633,13 @@ def test_encode_output_wire_matches_list_representation(
     bypass the widening entirely (orjson renders float32 arrays by
     shortest round-trip), and integer values render identically in
     every form — 0.1 is the distinguishing value."""
+    import mlserver.codecs.json as _jsoncodec
     from mlserver.codecs.json import encode_to_json_bytes
     from mlserver.types import TensorData
+
+    # The widened form is the default rendering — pin it so a
+    # polluted compact default cannot flip the expectation.
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
 
     payload = np.array([[0.1, 1.5], [2.5, 4.0]] * 100, dtype=dtype)
     assert payload.nbytes > 256  # above the threshold: the ARRAY-root leg

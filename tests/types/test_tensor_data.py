@@ -251,6 +251,19 @@ def test_prepare_f32_widens_to_f64():
     assert out[3] == 0.0 and str(out[3]) == "-0.0"
 
 
+def test_prepare_f32_compact_stays_f32():
+    """With rest_json_compact_floats, float32 stays float32."""
+    from mlserver.codecs.json import set_json_compact_floats
+
+    set_json_compact_floats(True)
+    try:
+        arr = np.array([1.5], dtype=np.float32)
+        out = tensordata.prepare_native_render(arr)
+        assert out.dtype == np.float32
+    finally:
+        set_json_compact_floats(False)
+
+
 def test_prepare_f32_nan_inf():
     """NaN and ±inf survive the f32→f64 widening."""
     arr = np.array([np.nan, np.inf, -np.inf], dtype=np.float32)

@@ -16,6 +16,7 @@ root of the model repository. They can also be set with environment variables.
 | `rest_worker_json` | `false` | `MLSERVER_REST_WORKER_JSON` |
 | `rest_binary_tensor` | `false` | `MLSERVER_REST_BINARY_TENSOR` |
 | `rest_worker_binary` | `false` | `MLSERVER_REST_WORKER_BINARY` |
+| `rest_json_compact_floats` | `false` | `MLSERVER_REST_JSON_COMPACT_FLOATS` |
 | `parallel_inference_transport` | `"queue"` | `MLSERVER_PARALLEL_INFERENCE_TRANSPORT` |
 
 For example, the following sets two inference workers per pool, enables raw FP32
@@ -189,6 +190,30 @@ The JSON and gRPC conversion options work with either transport. Compare
 return to the default transport, set `parallel_inference_transport` to
 `"queue"` and restart.
 
+### Compact FP32 JSON Responses
+
+`rest_json_compact_floats=true` renders FP32 tensor data on REST JSON
+responses with the shortest float32 round-trip text instead of the
+default widened float64 form — roughly 45–50% smaller response text on
+representative FP32 tensors, and slightly faster to serialize.
+
+This is a **wire-visible change**: the JSON text differs from the default
+rendering, while the parsed float32 values are identical. Enable it only
+when consumers convert parsed values to float32 before comparison (or
+accept the precision difference): ordinary float64 parses of the two
+forms differ — `0.1` and `0.10000000149011612` are unequal as float64
+even though both round to the same float32. The compact form applies to
+NumPy-backed FP32 tensor data — the form codec-encoded outputs carry;
+FP32 data supplied as plain Python lists keeps the widened text. A
+masked FP32 array serializes to a list (masked entries render as
+`null` on the wire), so it falls under the list-backed scope: it keeps
+the widened text. The
+setting applies to both the endpoint and the worker serializer paths;
+JSON-mode parameter dumps (datetimes, decimals, durations) are unaffected.
+
+When adaptive batching is enabled, mixed compact/non-compact requests in
+the same batch each receive their expected rendering — the coordinator
+preserves the FP32 buffer when any co-batched request needs it.
 
 ## ONNX CUDA Settings
 

@@ -324,6 +324,30 @@ class NdarrayMetadataEchoModel(MetadataEchoModel):
         return response
 
 
+class FP32EchoModel(MLModel):
+    """Returns a fixed float32 NDARRAY output root: pins the
+    compact-floats rendering across every serializer path (the only
+    representation the opt-in acts on)."""
+
+    async def load(self) -> bool:
+        self.ready = True
+        return True
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        arr = np.array([1.1, 2.2, 3.3], dtype=np.float32)
+        return InferenceResponse(
+            model_name=self.name,
+            outputs=[
+                ResponseOutput(
+                    name="output-0",
+                    shape=[1, 3],
+                    datatype="FP32",
+                    data=arr,
+                )
+            ],
+        )
+
+
 class DecodeEchoModel(MLModel):
     """Decodes the first input through the model's own decode — codec
     selection included — and echoes the decoded elements: a batched

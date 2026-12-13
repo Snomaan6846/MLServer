@@ -239,13 +239,24 @@ def test_encode_inference_response_bytes_numpy_scalars_coerce(data, expected):
     assert expected in encoded  # raw-byte spelling
 
 
-def test_encode_inference_response_bytes_numpy_scalar_matches_ndarray():
+def test_encode_inference_response_bytes_numpy_scalar_matches_ndarray(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """The SAME float32 value renders identically whether it travels
     as a loose scalar in a list or as an ndarray root: the coerced
     python float is the float64-widened form (the byte-preserving
-    bridge), never orjson's short float32 repr — it must not leak
-    through the loose-scalar path."""
+    bridge), never orjson's short float32 repr — that is the
+    wire-format change the rest_json_compact_floats opt-in gates,
+    and it must not leak through the loose-scalar path.
 
+    The compact default is PINNED off for this test: a leaked-True
+    process default (an earlier app opting in) would render the
+    ndarray compact (0.1) while the loose scalar stays widened —
+    a spurious failure of a parity that holds as configured."""
+
+    from mlserver.codecs.json import _CompactFloatsFlag
+
+    monkeypatch.setattr(_CompactFloatsFlag, "_default", False)
     loose = InferenceResponse(
         model_name="m",
         outputs=[
@@ -1403,6 +1414,97 @@ def test_plain_path_fires_for_ce_transport_shape() -> None:
     body = encode_inference_response_bytes(response)
     assert body == _encode_full_wire_bytes(response)
     assert b'"parameters":{}' in body
+
+
+def test_threshold_respects_compact_floats() -> None:
+    """The compact-mode size gate must NOT convert small float32 roots to lists when
+    the compact-FP32 opt-in is active: the ndarray buffer is the mechanism
+    for orjson's short float32 repr (OPT_SERIALIZE_NUMPY). A tolist'd root
+    carries widened Python floats — the default mode's form.
+    """
+    from mlserver.codecs.json import _CompactFloatsFlag
+    from mlserver.codecs.numpy import _encode_data
+    from mlserver.types import Datatype
+
+    small_fp32 = np.full((1, 2), 1.5, dtype=np.float32)
+
+    # Default (compact off): threshold fires, root is a list
+    _CompactFloatsFlag.set_default(False)
+    root = _encode_data(small_fp32, Datatype.FP32)
+    assert type(root) is list, "default: threshold must fire (list root)"
+    assert root == [1.5, 1.5]
+
+    # Compact on: threshold must NOT fire, root stays ndarray
+    _CompactFloatsFlag.set_default(True)
+    try:
+        root = _encode_data(small_fp32, Datatype.FP32)
+        assert type(root) is np.ndarray, (
+            "compact on: ndarray root required for short float32 repr — "
+            "a list root would carry widened Python floats"
+        )
+        assert root.dtype == np.float32
+    finally:
+        _CompactFloatsFlag.set_default(False)
+
+    # Large root: threshold never fires regardless of compact flag
+    large_fp32 = np.zeros((40, 40), dtype=np.float32)
+    _CompactFloatsFlag.set_default(True)
+    try:
+        root = _encode_data(large_fp32, Datatype.FP32)
+        assert type(root) is np.ndarray
+    finally:
+        _CompactFloatsFlag.set_default(False)
+    root = _encode_data(large_fp32, Datatype.FP32)
+    assert type(root) is np.ndarray
+
+
+def test_compact_on_renders_short_repr_not_widened() -> None:
+    """With compact_floats=true, a small float32 buffer must render the
+    short repr — proving the compact threshold fix keeps the ndarray root alive so
+    OPT_SERIALIZE_NUMPY writes the compact form, not the widened one."""
+    from mlserver.codecs.json import _CompactFloatsFlag
+    from mlserver.rest.utils import (
+        _encode_full_wire_bytes,
+        encode_inference_response_bytes,
+    )
+
+    small_fp32 = np.full((1, 2), 1.5, dtype=np.float32)
+    output = NumpyCodec.encode_output("o", small_fp32)
+    response = _ce_transport_response(id="compact-r1", outputs=[output])
+
+    # Engine: compact on → threshold skipped → ndarray root → prepare_native_render
+    # keeps float32 → orjson OPT_SERIALIZE_NUMPY writes short.
+    _CompactFloatsFlag.set_default(True)
+    try:
+        body = encode_inference_response_bytes(response)
+        full = _encode_full_wire_bytes(response)
+        assert body == full, "compact on: plain path and full path must agree"
+        # float32 1.5 is exactly representable in binary — both reprs are "1.5".
+        # Use a value that requires different reprs to distinguish compact from widened:
+        wide_val = np.float32(1.1)  # 1.1 is NOT exactly representable
+        wide_output = NumpyCodec.encode_output(
+            "w", np.array([[wide_val]], dtype=np.float32)
+        )
+        wide_response = _ce_transport_response(id="compact-r2", outputs=[wide_output])
+        wide_body = encode_inference_response_bytes(wide_response)
+        assert (
+            b"1.1" in wide_body
+        ), f"compact on: short repr expected (1.1), got {wide_body!r}"
+        assert (
+            b"1.100000023841858" not in wide_body
+        ), "compact on: WIDENED repr found — threshold fired when it must not"
+    finally:
+        _CompactFloatsFlag.set_default(False)
+
+    # Default mode: the same value must render WIDENED (byte-preserving bridge)
+    default_output = NumpyCodec.encode_output(
+        "d", np.array([[np.float32(1.1)]], dtype=np.float32)
+    )
+    default_response = _ce_transport_response(id="compact-r3", outputs=[default_output])
+    default_body = encode_inference_response_bytes(default_response)
+    assert (
+        b"1.100000023841858" in default_body
+    ), f"default: widened repr expected, got {default_body!r}"
 
 
 def test_decimal_metadata_declines_and_full_renderer_recovers() -> None:

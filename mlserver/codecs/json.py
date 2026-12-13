@@ -2,6 +2,8 @@
 
 import json
 import numpy as np
+from contextvars import ContextVar
+from contextlib import contextmanager
 from typing import Any
 
 try:
@@ -53,6 +55,77 @@ def _encode_object_to_bytes(obj: Any) -> Any:
     raise TypeError
 
 
+# Opt-in compact FP32 JSON rendering (rest_json_compact_floats).
+class _CompactFloatsFlag:
+    """Process-level default + per-request ContextVar override.
+
+    The default is set once at bootstrap from Settings (server, frontend
+    children, workers); False keeps the byte-preserving widened form. When
+    the per-request override is present it takes precedence; when absent
+    (direct serializer calls, worker processes) the process default applies.
+    """
+
+    _default: bool = False
+    _override: ContextVar["bool | None"] = ContextVar(
+        "_compact_floats_override", default=None
+    )
+
+    @classmethod
+    def set_default(cls, value: bool) -> None:
+        cls._default = value
+
+    @classmethod
+    def get(cls) -> bool:
+        override = cls._override.get()
+        if override is not None:
+            return override
+        return cls._default
+
+
+# JSON-mode conversion for non-ndarray response values (see
+# json_mode_convert): built once — it runs on the response hot path.
+_JSON_MODE_ADAPTER: "Any | None" = None
+
+
+def set_json_compact_floats(enabled: bool) -> None:
+    """Set the compact-FP32 JSON rendering opt-in's process default
+    (see Settings). Per-request scoping is handled by the REST
+    endpoint handlers — each app's requests override this default
+    for their duration."""
+    _CompactFloatsFlag.set_default(enabled)
+
+
+def set_json_compact_floats_override(value: bool) -> None:
+    """Set the compact-floats override for the current task (no reset).
+
+    Used by the streaming endpoint: the stream's chunks render in a
+    child task that inherits this override from the copied context."""
+    _CompactFloatsFlag._override.set(value)
+
+
+@contextmanager
+def json_compact_floats_scope(value: "bool | None"):
+    """Scope the per-request compact-floats override; None = no override."""
+    if value is None:
+        yield
+        return
+    token = _CompactFloatsFlag._override.set(value)
+    try:
+        yield
+    finally:
+        _CompactFloatsFlag._override.reset(token)
+
+
+def json_compact_floats_enabled() -> bool:
+    """Read the compact-FP32 JSON rendering opt-in's current value.
+
+    Inside a request it reflects the serving app's per-request
+    setting (set by the REST endpoint handlers); outside a request
+    it reflects the process-level default (set at bootstrap).
+    """
+    return _CompactFloatsFlag.get()
+
+
 def encode_to_json_bytes(v: Any, *, native_numpy: bool = False) -> bytes:
     """encodes a dict into json bytes, can deal with byte like values gracefully"""
     if orjson is None:
@@ -95,7 +168,8 @@ def _coerce_numpy_scalars(value: Any) -> Any:
     tensor.flatten()]``); this mirrors it for values that reach the
     conversion as loose scalars. The widened python float renders
     exactly what the tolist'd ndarray path renders — orjson's own
-    loose-scalar rendering would emit the SHORT float32 repr.
+    loose-scalar rendering would emit the SHORT float32 repr, the
+    wire-format change the rest_json_compact_floats opt-in gates.
     """
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         return value.item()
@@ -106,11 +180,6 @@ def _coerce_numpy_scalars(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _coerce_numpy_scalars(v) for k, v in value.items()}
     return value
-
-
-# JSON-mode conversion for non-ndarray response values (see
-# json_mode_convert): built once — it runs on the response hot path.
-_JSON_MODE_ADAPTER: "Any | None" = None
 
 
 def json_mode_convert(value: Any) -> Any:

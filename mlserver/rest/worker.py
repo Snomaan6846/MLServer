@@ -21,7 +21,11 @@ from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
 
-from ..codecs.json import decode_from_bytelike_json_to_dict, encode_to_json_bytes
+from ..codecs.json import (
+    decode_from_bytelike_json_to_dict,
+    encode_to_json_bytes,
+    json_compact_floats_scope,
+)
 from ..handlers import DataPlane
 from ..parallel.logging import logger
 from ..types import InferenceRequest, InferenceResponse
@@ -53,6 +57,12 @@ class RawReply:
 
 
 def _http_response(reply: RawReply) -> Response:
+    # Pass-through: the reply's headers are already correct for their
+    # path — binary replies carry the encoder-generated framing headers
+    # (Inference-Header-Content-Length) and JSON replies carry the
+    # already-filtered CloudEvents headers. The transport-owned filter
+    # (content-type, content-length) applies on the JSON branch ONLY
+    # (see process_raw_request below).
     return Response(
         reply.body,
         status_code=reply.status,
@@ -122,7 +132,9 @@ def encode_response(response: InferenceResponse) -> bytes:
     """Apply the same validated schema and serialization flags as REST."""
     checked = response_adapter.validate_python(response, from_attributes=True)
     # The SAME serializer as the endpoint: python-mode dump (ndarray roots to orjson's
-    # OPT_SERIALIZE_NUMPY) with the metadata's JSON-mode scalar conversion.
+    # OPT_SERIALIZE_NUMPY — the compact-floats opt-in applies) with the metadata's
+    # JSON-mode scalar conversion. A JSON-mode dump here widened FP32 tensors to Python
+    # floats before encoding, making the flag inert.
     return encode_inference_response_bytes(checked)
 
 
@@ -159,6 +171,12 @@ async def process_raw_request(
         body, headers = request.method_args
         if not isinstance(body, bytes) or not isinstance(headers, dict):
             raise TypeError("Raw REST inference requires bytes and HTTP headers")
+        # The dispatching app's compact-floats opt-in: the worker renders the JSON
+        # reply, so the app's setting must travel with the request — the worker's
+        # process default belongs to a different app otherwise (several apps can share
+        # one worker pool). The envelope field carries it (never method_kwargs,
+        # which flows verbatim to the model method).
+        compact_floats = request.compact_floats
         # Binary frames are only honored when the extension is enabled: a
         # stray Inference-Header-Content-Length on a JSON request must not
         # bypass the rest_binary_tensor opt-in (a smuggled frame parses as
@@ -188,43 +206,49 @@ async def process_raw_request(
                 setattr(worker, "_rest_raw_data_plane", data_plane)
         finally:
             conversion_duration += perf_counter() - started
-        response = await data_plane.infer(
-            payload, request.model_name, request.model_version
-        )
-        inference_succeeded = True
-        started = perf_counter()
-        try:
-            if binary_request:
-                # Import at the dispatch boundary: binary_endpoints imports
-                # this module, so the dependency is deferred to call time.
-                from .binary_endpoints import encode_worker_binary_reply
+        # Scope the app's compact-floats opt-in around inference AND render:
+        # the compact-mode size gate reads the flag during the codec's encode step
+        # (DataPlane.infer → predict → encode_output → _encode_data) —
+        # setting the flag only at render time is too late for the root
+        # representation decision.
+        with json_compact_floats_scope(compact_floats):
+            response = await data_plane.infer(
+                payload, request.model_name, request.model_version
+            )
+            inference_succeeded = True
+            started = perf_counter()
+            try:
+                if binary_request:
+                    # Import at the dispatch boundary: binary_endpoints imports
+                    # this module, so the dependency is deferred to call time.
+                    from .binary_endpoints import encode_worker_binary_reply
 
-                try:
-                    reply = encode_worker_binary_reply(response, payload)
-                except BinaryTensorError as error:
-                    # Mirror the frontend endpoint: an output that cannot be
-                    # represented under its declared datatype is a model error
-                    # (500), not a mistyped inline-JSON fallback.
-                    reply = RawReply(
-                        encode_to_json_bytes({"detail": error.detail}),
-                        {},
-                        status=500,
-                    )
-            else:
-                response_headers = extract_headers(response) or {}
-                # The transport owns the framing headers (the same
-                # filter the standard endpoint applies): a model-
-                # supplied content-type must not relabel the JSON
-                # body, and Starlette's media_type produces the
-                # correct Content-Type. CloudEvents and other
-                # application headers pass through. Binary replies
-                # do NOT flow through this branch — the binary
-                # encoder's framing headers are preserved as-is.
-                response_headers = filter_transport_headers(response_headers)
-                encoded = encode_response(response)
-                reply = RawReply(encoded, response_headers)
-        finally:
-            conversion_duration += perf_counter() - started
+                    try:
+                        reply = encode_worker_binary_reply(response, payload)
+                    except BinaryTensorError as error:
+                        # Mirror the frontend endpoint: an output that cannot be
+                        # represented under its declared datatype is a model error
+                        # (500), not a mistyped inline-JSON fallback.
+                        reply = RawReply(
+                            encode_to_json_bytes({"detail": error.detail}),
+                            {},
+                            status=500,
+                        )
+                else:
+                    response_headers = extract_headers(response) or {}
+                    # The transport owns the framing headers (the same
+                    # filter the standard endpoint applies): a model-
+                    # supplied content-type must not relabel the JSON
+                    # body, and Starlette's media_type produces the
+                    # correct Content-Type. CloudEvents and other
+                    # application headers pass through. Binary replies
+                    # do NOT flow through this branch — the binary
+                    # encoder's framing headers are preserved as-is.
+                    response_headers = filter_transport_headers(response_headers)
+                    encoded = encode_response(response)
+                    reply = RawReply(encoded, response_headers)
+            finally:
+                conversion_duration += perf_counter() - started
         reply.conversion_duration = conversion_duration
         return ModelResponseMessage(id=request.id, return_value=reply)
     except (Exception, asyncio.CancelledError) as error:
@@ -243,8 +267,16 @@ async def process_raw_request(
 
 
 class RawEndpoints:
-    def __init__(self, data_plane: DataPlane):
+    def __init__(
+        self,
+        data_plane: DataPlane,
+        compact_floats: bool | None = None,
+    ):
         self._data_plane = data_plane
+        # The dispatching app's compact-floats opt-in, forwarded to the worker so the
+        # worker-side render honours THIS app's setting (None: not specified — the
+        # worker keeps its process default, for direct users of this class).
+        self._compact_floats = compact_floats
 
     async def infer(
         self, request: Request, model_name: str, model_version: str | None = None
@@ -296,6 +328,7 @@ class RawEndpoints:
                     model_version=model.version,
                     method_name=RAW_INFER_METHOD,
                     method_args=[body, headers],
+                    compact_floats=self._compact_floats,
                 )
                 try:
                     response = await model._dispatcher.dispatch_request(message)
@@ -333,13 +366,23 @@ class RawEndpoints:
                     reply = payload
                 else:
                     insert_headers(payload, headers)
-                    prediction = await self._data_plane.infer(
-                        payload, model_name, model_version
-                    )
-                    response_headers = extract_headers(prediction) or {}
-                    # The same JSON header policy as the standard endpoint
-                    # and the worker-rendered JSON branch: model-supplied
-                    # framing headers must not relabel the JSON body.
-                    response_headers = filter_transport_headers(response_headers)
-                    reply = RawReply(encode_response(prediction), response_headers)
+                    # The dispatching app's compact-floats opt-in applies to
+                    # THIS app's requests end to end on the fallback path
+                    # (batched models, unpooled servers, non-JSON content):
+                    # the batch coordinator captures it at enqueue, and this
+                    # branch's frontend render reads it through the request's
+                    # context. Without the scope, an app whose setting
+                    # differs from the process default (multiple apps
+                    # sharing one process) would enqueue and render with
+                    # the process's setting instead of its own.
+                    with json_compact_floats_scope(self._compact_floats):
+                        prediction = await self._data_plane.infer(
+                            payload, model_name, model_version
+                        )
+                        response_headers = extract_headers(prediction) or {}
+                        # The same JSON header policy as the standard endpoint
+                        # and the worker-rendered JSON branch: model-supplied
+                        # framing headers must not relabel the JSON body.
+                        response_headers = filter_transport_headers(response_headers)
+                        reply = RawReply(encode_response(prediction), response_headers)
         return _http_response(reply)

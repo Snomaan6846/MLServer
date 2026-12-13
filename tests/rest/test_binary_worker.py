@@ -672,6 +672,31 @@ class TestFrontendBinaryDispatch:
         assert response.headers["x-reply"] == "yes"
         local.assert_not_called()
 
+    async def test_binary_dispatch_forwards_compact_floats_setting(
+        self, data_plane: DataPlane, sum_model: MLModel, mocker: MockerFixture
+    ):
+        """The binary dispatch path forwards the dispatching app's
+        compact-floats opt-in to the worker (the worker renders
+        inline-JSON outputs for binary requests, so it must honour
+        THIS app's setting); unspecified sends no envelope flag and
+        the worker keeps its process default."""
+        model = parallel(sum_model)
+        mocker.patch.object(data_plane._model_registry, "get_model", return_value=model)
+        body, header_length = binary_frame()
+
+        for compact_floats, expected in (
+            (True, True),
+            (False, False),
+            (None, None),
+        ):
+            endpoint = BinaryTensorEndpoints(
+                data_plane, worker_binary=True, compact_floats=compact_floats
+            )
+            await endpoint.infer(binary_request(body, header_length), model.name)
+            (envelope,) = dispatch_mock(model).call_args.args
+            assert envelope.compact_floats == expected
+            assert envelope.method_kwargs == {}
+
     async def test_disabled_keeps_local_parsing(
         self, data_plane: DataPlane, sum_model: MLModel, mocker: MockerFixture
     ):

@@ -19,6 +19,7 @@ from ..types import (
 )
 from ..handlers import DataPlane, ModelRepositoryHandlers
 from ..utils import insert_headers, extract_headers
+from ..codecs.json import json_compact_floats_scope, set_json_compact_floats_override
 
 from .responses import ServerSentEvent
 from .openapi import get_openapi_schema, get_model_schema_uri, get_model_schema
@@ -37,8 +38,10 @@ class Endpoints:
     business logic to the internal handlers.
     """
 
-    def __init__(self, data_plane: DataPlane):
+    def __init__(self, data_plane: DataPlane, compact_floats: bool | None = None):
         self._data_plane = data_plane
+        # This app's compact-FP32 rendering opt-in (None: process default).
+        self._compact_floats = compact_floats
 
     async def live(self) -> Response:
         is_live = await self._data_plane.live()
@@ -116,37 +119,39 @@ class Endpoints:
         # (A comment, NOT a docstring: FastAPI promotes endpoint
         # docstrings into the OpenAPI operation description — internal
         # implementation language must not leak to API clients.)
-        request_headers = dict(raw_request.headers)
-        insert_headers(payload, request_headers)
+        # Task-scoped: the override cannot leak across requests.
+        with json_compact_floats_scope(self._compact_floats):
+            request_headers = dict(raw_request.headers)
+            insert_headers(payload, request_headers)
 
-        inference_response = await self._data_plane.infer(
-            payload, model_name, model_version
-        )
-
-        # FastAPI's response_model validation is gone (a Response
-        # return skips it): exact InferenceResponse short-circuits;
-        # duck-typed responses go through the schema adapter
-        # (nested tensors unvalidated — revalidate_instances='never').
-        checked = (
-            inference_response
-            if type(inference_response) is InferenceResponse
-            else response_adapter.validate_python(
-                inference_response, from_attributes=True
+            inference_response = await self._data_plane.infer(
+                payload, model_name, model_version
             )
-        )
 
-        # Extract-and-clear transport headers BEFORE serialization:
-        # extract_headers mutates parameters.headers — serializing
-        # first would leak request headers (x-*, Ce-*) into the body.
-        response_headers = extract_headers(checked)
-        response_headers = filter_transport_headers(response_headers or {})
+            # FastAPI's response_model validation is gone (a Response
+            # return skips it): exact InferenceResponse short-circuits;
+            # duck-typed responses go through the schema adapter
+            # (nested tensors unvalidated — revalidate_instances='never').
+            checked = (
+                inference_response
+                if type(inference_response) is InferenceResponse
+                else response_adapter.validate_python(
+                    inference_response, from_attributes=True
+                )
+            )
 
-        content = encode_inference_response_bytes(checked)
-        response = Response(content=content, media_type="application/json")
-        if response_headers:
-            response.headers.update(response_headers)
+            # Extract-and-clear transport headers BEFORE serialization:
+            # extract_headers mutates parameters.headers — serializing
+            # first would leak request headers (x-*, Ce-*) into the body.
+            response_headers = extract_headers(checked)
+            response_headers = filter_transport_headers(response_headers or {})
 
-        return response
+            content = encode_inference_response_bytes(checked)
+            response = Response(content=content, media_type="application/json")
+            if response_headers:
+                response.headers.update(response_headers)
+
+            return response
 
     async def infer_stream(
         self,
@@ -155,6 +160,11 @@ class Endpoints:
         model_name: str,
         model_version: str | None = None,
     ) -> StreamingResponse:
+        # No reset: the stream's chunks render after this method returns,
+        # in a child task of this request — asyncio copies the context
+        # into it, so the override stays bounded by this request.
+        if self._compact_floats is not None:
+            set_json_compact_floats_override(self._compact_floats)
 
         request_headers = dict(raw_request.headers)
         insert_headers(payload, request_headers)

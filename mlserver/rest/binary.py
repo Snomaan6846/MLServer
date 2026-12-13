@@ -25,7 +25,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..codecs.numpy import LOGICAL_BYTES_ELEMENTS, LOGICAL_BYTES_SENTINEL
-from ..types import InferenceRequest, InferenceResponse, TensorData
+from ..types import InferenceRequest, InferenceResponse, TensorData, tensordata
 
 HEADER_NAME = "inference-header-content-length"
 
@@ -801,8 +801,33 @@ def _inline_json_data(data: Any) -> Any:
     same element loop — orjson cannot serialize raw bytes, so an
     undecoded element would turn a protocol-legal JSON fallback into a
     500.
+
+    FP32 arrays honour the rest_json_compact_floats opt-in: with the
+    flag on, the flat array is serialized in isolation and returned
+    as an orjson.Fragment (shortest round-trip text, byte-identical
+    to the plain-JSON path's native rendering) so the fallback
+    renders byte-identically — the fallback's contract is "what the
+    JSON path would have returned". Default (flag off): tolist's
+    widened Python floats, unchanged.
     """
     if isinstance(data, np.ndarray):
+        if data.dtype.name == "float32":
+            # Deferred import: reads the CURRENT flag value (set at
+            # bootstrap from Settings in every process).
+            from ..codecs.json import json_compact_floats_enabled
+
+            if json_compact_floats_enabled() and type(data) is np.ndarray:
+                # Only the exact base class (a subclass's tolist may
+                # differ — subclasses fall to the element loop below).
+                # Shared buffer prep plus fragment wrap: the header dump
+                # carries no NumPy option, so no other ndarray can reach
+                # the native reader.
+                return orjson.Fragment(
+                    orjson.dumps(
+                        tensordata.prepare_native_render(data),
+                        option=orjson.OPT_SERIALIZE_NUMPY,
+                    )
+                )
         data = data.reshape(-1).tolist()
     if isinstance(data, (list, tuple)):
         return [_inline_json_element(elem) for elem in data]
@@ -874,5 +899,8 @@ def encode_binary_response(
                 out_header["parameters"] = params
         header["outputs"].append(out_header)
 
+    # The header is dumped WITHOUT OPT_SERIALIZE_NUMPY: the compact FP32 roots embed as
+    # pre-serialized Fragments (normalized first). Any OTHER ndarray raises TypeError —
+    # instead of an unaligned native read.
     header_bytes = orjson.dumps(header)
     return b"".join([header_bytes, *chunks]), len(header_bytes)

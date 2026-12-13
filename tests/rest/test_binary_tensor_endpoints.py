@@ -634,6 +634,102 @@ class TestBatchingCompatibility:
         assert isinstance(restored, np.ndarray)
 
 
+def test_inline_json_data_compact_mode_excludes_masked_and_strided():
+    """The compact inline FP32 path must keep masked arrays on the
+    list rendering (the native renderer accepts only the base ndarray
+    class, and tolist preserves masked entries as null) and must
+    normalize strided buffers to contiguous before the native
+    rendering (orjson rejects non-contiguous arrays)."""
+    import numpy as np
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import _inline_json_data
+
+    masked = np.ma.masked_array(
+        [1.0, 2.0, 3.0], mask=[False, True, False], dtype=np.float32
+    )
+    strided = np.arange(6, dtype=np.float32)[::2]
+
+    # Save the incoming flag: force-disabling on cleanup would flip
+    # the setting for every later test when it was already enabled.
+    incoming_compact = json_compact_floats_enabled()
+    set_json_compact_floats(True)  # normally set at MLServer bootstrap
+    try:
+        # Masked: the list path — masked entries render as null
+        masked_result = _inline_json_data(masked)
+        assert masked_result == [1.0, None, 3.0], masked_result
+
+        # Strided: renders natively (normalized to contiguous) — the
+        # compact root embeds as a pre-serialized orjson.Fragment
+        # (the only array the header's native reader ever sees);
+        # its bytes are the array's own compact rendering
+        strided_result = _inline_json_data(strided)
+        assert orjson.dumps(strided_result) == b"[0.0,2.0,4.0]", strided_result
+    finally:
+        set_json_compact_floats(incoming_compact)
+
+
+def test_inline_json_data_compact_mode_preserves_matrix_shape():
+    """An ndarray subclass (e.g. np.matrix) takes the tolist() element
+    loop, NOT the compact native path (which is exact-base-class only,
+    matching the unary renderer's is_native_eligible). The values must
+    match the unary REST JSON render — both produce the subclass's own
+    tolist() output (widened), never the compact base-storage read."""
+    import numpy as np
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import _inline_json_data
+    from mlserver.rest.utils import encode_inference_response_bytes
+    from mlserver.types import InferenceResponse, Parameters, ResponseOutput, TensorData
+    from mlserver.utils import extract_headers
+
+    matrix = np.matrix([[1.1, 2.2]], dtype=np.float32)
+
+    incoming_compact = json_compact_floats_enabled()
+    set_json_compact_floats(True)
+    try:
+        inline = _inline_json_data(matrix)
+
+        # The unary renderer's actual output for the same matrix:
+        # is_native_eligible excludes matrix (not exact ndarray)
+        # → model_dump(mode="json") calls the subclass's tolist()
+        # → widened Python floats, 2-D shape preserved
+        response = InferenceResponse(
+            model_name="m",
+            id="matrix-shape",
+            outputs=[
+                ResponseOutput(
+                    name="o",
+                    datatype="FP32",
+                    shape=[1, 2],
+                    data=TensorData(root=matrix),
+                )
+            ],
+        )
+        response.parameters = Parameters(headers={"Ce-Id": "ms"})
+        extract_headers(response)
+
+        unary_body = encode_inference_response_bytes(response)
+        # Extract just the "data" value from the unary output
+        import json as json_mod
+
+        unary_data = json_mod.loads(unary_body)["outputs"][0]["data"]
+        # The inline must produce the SAME values as the unary renderer
+        assert inline == unary_data, (
+            f"inline={inline!r} differs from unary={unary_data!r} — "
+            "the binary inline must match the unary REST JSON "
+            "renderer for ndarray subclass roots"
+        )
+    finally:
+        set_json_compact_floats(incoming_compact)
+
+
 def test_encode_output_bytes_integer_narrowing_packs_or_refuses():
     """A wider integer array under a narrower integer declaration
     keeps the binary chunk when every value fits (the list-path
@@ -1118,6 +1214,78 @@ def test_encode_output_bytes_object_decimal_overflow():
     )
 
 
+def test_inline_json_header_rejects_unvetted_ndarray():
+    """The header dump carries no NumPy option: the compact FP32
+    root embeds as a pre-serialized orjson.Fragment — the only array
+    the native reader ever sees (normalized for alignment, contiguity
+    and byte order first). An ndarray nested anywhere else (a dict
+    value inside the data root) fails the dump with TypeError — the
+    same failure as a non-ndarray — instead of an unaligned native read
+    (orjson's Rust slice construction checks no alignment; undefined
+    behaviour on strict-alignment platforms). Both compact-floats
+    settings refuse."""
+    import json as _json
+
+    import numpy as np
+    import orjson
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import _inline_json_data, encode_binary_response
+    from mlserver.types import InferenceResponse, ResponseOutput, TensorData
+
+    # a byte-offset view into a larger buffer: not aligned
+    unaligned = np.zeros(9, dtype=np.uint8)[1:5].view(np.float32)
+    assert not unaligned.flags.aligned
+
+    def response():
+        return InferenceResponse(
+            model_name="m",
+            outputs=[
+                ResponseOutput(
+                    name="o",
+                    datatype="FP32",
+                    shape=[1],
+                    data=TensorData.model_construct(root=[{"x": unaligned}]),
+                )
+            ],
+        )
+
+    incoming = json_compact_floats_enabled()
+    try:
+        for compact in (False, True):
+            set_json_compact_floats(compact)
+            with pytest.raises(TypeError):
+                encode_binary_response(response(), default_binary=False)
+
+        # the compact ROOT still renders: normalized, embedded as a
+        # Fragment, byte-identical to the array's own native dump
+        set_json_compact_floats(True)
+        root = np.array([1.1, 2.2, 3.3], dtype=np.float32)
+        resp = InferenceResponse(
+            model_name="m",
+            outputs=[
+                ResponseOutput(
+                    name="o",
+                    datatype="FP32",
+                    shape=[3],
+                    data=TensorData.model_construct(root=root),
+                )
+            ],
+        )
+        body, hlen = encode_binary_response(resp, default_binary=False)
+        header = _json.loads(body[:hlen])
+        assert header["outputs"][0]["data"] == [1.1, 2.2, 3.3]
+        inline = _inline_json_data(root)
+        assert orjson.dumps(inline) == orjson.dumps(
+            root, option=orjson.OPT_SERIALIZE_NUMPY
+        )
+    finally:
+        set_json_compact_floats(incoming)
+
+
 def test_encode_output_bytes_object_longdouble():
     """Exactly representable NumPy extended-precision scalars pack:
     np.longdouble's .item() stays a NumPy scalar (Python has no
@@ -1260,6 +1428,58 @@ def test_encode_output_bytes_masked_bool_fill_bytes():
     assert _encode_output_bytes(
         out(np.ma.masked_array([0, 1], mask=[False, False], dtype=np.int64))
     ) == bytes([0, 1])
+
+
+def test_inline_json_root_numpy_scalar_converts():
+    """A loose NumPy scalar as an inline-JSON ROOT converts to its
+    Python value — the same conversion list ELEMENTS
+    get: np.float32(0.1) renders the plain-JSON path's widened
+    0.10000000149011612, not the native reader's short 0.1 and not a
+    header-dump failure (the dump carries no NumPy option). The
+    compact FP32 ndarray root path is unchanged."""
+    import json as _json
+
+    import numpy as np
+
+    from mlserver.codecs.json import (
+        json_compact_floats_enabled,
+        set_json_compact_floats,
+    )
+    from mlserver.rest.binary import encode_binary_response
+    from mlserver.types import InferenceResponse, ResponseOutput, TensorData
+
+    def resp(root):
+        return InferenceResponse(
+            model_name="m",
+            outputs=[
+                ResponseOutput(
+                    name="o",
+                    datatype="FP32",
+                    shape=[1],
+                    data=TensorData.model_construct(root=root),
+                )
+            ],
+        )
+
+    incoming = json_compact_floats_enabled()
+    try:
+        for compact in (False, True):
+            set_json_compact_floats(compact)
+            body, hlen = encode_binary_response(
+                resp(np.float32(0.1)), default_binary=False
+            )
+            header = _json.loads(body[:hlen])
+            # the scalar conversion is independent of the compact
+            # opt-in (a scalar ROOT is not the compact ndarray path)
+            assert header["outputs"][0]["data"] == 0.10000000149011612, header
+
+        # the compact FP32 ndarray root path is unchanged (Fragment)
+        arr = np.array([1.1, 2.2, 3.3], dtype=np.float32)
+        body, hlen = encode_binary_response(resp(arr), default_binary=False)
+        header = _json.loads(body[:hlen])
+        assert header["outputs"][0]["data"] == [1.1, 2.2, 3.3], header
+    finally:
+        set_json_compact_floats(incoming)
 
 
 def test_encode_output_bytes_masked_matrix():

@@ -1345,8 +1345,8 @@ class TestParseBinaryRequestBytesDecode:
 
 def test_binary_encoding_parity_ndarray_vs_list_root():
     """The binary chunk for an FP32 tensor must be byte-identical whether
-    the root is an ndarray (the size gate preserved it) or a list
-    (the size gate converted it) — the binary wire format is the
+    the root is an ndarray (the size gate preserved it under compact mode) or a list
+    (the size gate converted it in default mode) — the binary wire format is the
     deployed contract, not the IPC representation."""
     from mlserver.types import ResponseOutput, TensorData
 

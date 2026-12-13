@@ -1423,3 +1423,35 @@ def test_worker_binary_defaults_off():
     settings = Settings()
     assert settings.rest_binary_tensor is False
     assert settings.rest_worker_binary is False
+
+
+def test_rest_json_compact_floats_defaults_off(monkeypatch):
+    import os
+
+    from mlserver import Settings
+
+    # Isolate from the host: MLSERVER_* env vars (in ANY case
+    # variant — pydantic-settings matches case-insensitively on some
+    # platforms) and the .env file can flip the flag on a developer
+    # or CI machine.
+    for key in list(os.environ):
+        if key.lower() == "mlserver_rest_json_compact_floats":
+            monkeypatch.delenv(key)
+    assert Settings(_env_file=None).rest_json_compact_floats is False
+
+
+def test_rest_json_compact_floats_env_var(monkeypatch):
+    from mlserver import Settings
+
+    monkeypatch.setenv("MLSERVER_REST_JSON_COMPACT_FLOATS", "true")
+    # Clear any case variants that could override the uppercase key
+    # (pydantic-settings lowercases both — a stale lowercase "false"
+    # from the host would win over the just-set uppercase "true")
+    import os
+
+    for key in list(os.environ):
+        if key.lower() == "mlserver_rest_json_compact_floats" and key != (
+            "MLSERVER_REST_JSON_COMPACT_FLOATS"
+        ):
+            monkeypatch.delenv(key)
+    assert Settings(_env_file=None).rest_json_compact_floats is True

@@ -54,6 +54,35 @@ def test_above_threshold_keeps_ndarray() -> None:
     assert isinstance(root, np.ndarray)
 
 
+def test_compact_scope_is_fp32_only() -> None:
+    """The documented contract scopes rest_json_compact_floats to FP32
+    (performance.md: "applies to NumPy-backed FP32 tensor data"). Non-FP32
+    dtypes always take the list conversion regardless of the flag — the
+    ndarray root for a small INT32 or FP64 has no compact benefit and a
+    larger IPC payload."""
+    from mlserver.codecs.json import _CompactFloatsFlag
+
+    non_fp32_cases: list[tuple[np.ndarray]] = [
+        (np.array([1.1, 2.2], dtype=np.float64),),
+        (np.array([1, 2], dtype=np.int32),),
+        (np.array([1, 2], dtype=np.int64),),
+        (np.array([True, False], dtype=np.bool_),),
+    ]
+    for compact in (False, True):
+        _CompactFloatsFlag.set_default(compact)
+        try:
+            for (arr,) in non_fp32_cases:
+                root, _ = _encode_root(arr)
+                root_type = type(root).__name__
+                assert type(root) is list, (
+                    f"compact={compact}, dtype={arr.dtype}: expected list, "
+                    f"got {root_type} — the compact feature's documented "
+                    f"scope is FP32 only"
+                )
+        finally:
+            _CompactFloatsFlag.set_default(False)
+
+
 def test_bytes_inputs_take_the_bytes_branch_unchanged() -> None:
     # BYTES-declared inputs return from the codec's dedicated BYTES handling
     # before the size gate applies (encode_str converts each str element to

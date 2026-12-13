@@ -356,8 +356,18 @@ def prepare_native_render(data: ndarray) -> ndarray:
         # noncanonical byte exists (canonical arrays keep zero-copy).
         flat = flat != 0
     if flat.dtype == _FLOAT32_DTYPE:
-        # The byte-preserving bridge: float32 -> float64 renders
-        # exactly what the tolist path renders.
+        # Reads the CURRENT flag value on every call (set at bootstrap
+        # from Settings).
+        from ..codecs.json import json_compact_floats_enabled
+
+        if json_compact_floats_enabled():
+            # Opt-in (rest_json_compact_floats): orjson writes the
+            # shortest float32 round-trip repr — ~50% smaller responses,
+            # same float32 values, DIFFERENT text than the default
+            # widened form.
+            return flat
+        # The byte-preserving bridge (default): float32 -> float64
+        # renders exactly what the tolist path renders.
         return flat.astype("float64")
     return flat
 

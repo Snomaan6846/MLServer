@@ -18,6 +18,7 @@ from ..settings import Settings
 from ..handlers import DataPlane, ModelRepositoryHandlers
 from ..types import InferenceResponse
 from ..tracing import get_tracer_provider
+from ..codecs.json import set_json_compact_floats
 
 
 class APIRoute(FastAPIRoute):
@@ -58,7 +59,15 @@ def create_app(
     *,
     track_inference_response: Callable[[ASGIApp], ASGIApp] | None = None,
 ) -> FastAPI:
-    endpoints = Endpoints(data_plane)
+    # The compact-floats opt-in is per-app: each endpoint class carries
+    # this app's setting and scopes the ContextVar override around its
+    # request handlers. The flag only changes FP32 ndarray rendering,
+    # which non-inference routes never produce — they see the
+    # process-level default set here (idempotent with the one
+    # MLServer.__init__ sets for workers and direct serializer calls).
+    set_json_compact_floats(settings.rest_json_compact_floats)
+
+    endpoints = Endpoints(data_plane, compact_floats=settings.rest_json_compact_floats)
     model_repository_endpoints = ModelRepositoryEndpoints(model_repository_handlers)
 
     infer_endpoint: Callable = endpoints.infer
@@ -73,12 +82,15 @@ def create_app(
         if settings.rest_worker_json:
             from .worker import RawEndpoints
 
-            json_infer = RawEndpoints(data_plane).infer
+            json_infer = RawEndpoints(
+                data_plane, compact_floats=settings.rest_json_compact_floats
+            ).infer
 
         binary_infer = BinaryTensorEndpoints(
             data_plane,
             json_infer=json_infer,
             worker_binary=settings.rest_worker_binary,
+            compact_floats=settings.rest_json_compact_floats,
         ).infer
 
         async def infer_with_binary(
@@ -109,7 +121,9 @@ def create_app(
     elif settings.rest_worker_json:
         from .worker import RawEndpoints
 
-        infer_endpoint = RawEndpoints(data_plane).infer
+        infer_endpoint = RawEndpoints(
+            data_plane, compact_floats=settings.rest_json_compact_floats
+        ).infer
         # A Request argument avoids frontend JSON conversion. Preserve the
         # public body schema even though FastAPI no longer parses it here.
         inference_openapi = {

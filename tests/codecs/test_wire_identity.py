@@ -404,6 +404,117 @@ def test_source_buffer_not_mutated_by_serialization():
 
 
 # ---------------------------------------------------------------------
+# The compact-FP32 opt-in (rest_json_compact_floats)
+# ---------------------------------------------------------------------
+
+
+def test_compact_floats_default_off(monkeypatch):
+    """Default: the widened bridge — byte-identical to the reference
+    form (the list-path pipeline's output)."""
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    payload = np.array([0.1, 1.5], dtype=np.float32)
+    wire = _wire_bytes(payload)
+    ref = _reference_bytes(payload)
+    assert wire == ref
+    # the widened float64 text (the reference form), not the short repr
+    assert b"0.10000000149011612" in wire
+
+
+def test_compact_floats_opt_in(monkeypatch):
+    """Opt-in: shortest float32 repr — smaller bytes, same float32
+    values, DIFFERENT text (the documented trade)."""
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+    payload = np.array([0.1, 1.5] * 100, dtype=np.float32)
+    assert payload.nbytes > 256  # above the threshold: the compact native render
+    wire = _wire_bytes(payload)
+    ref = _reference_bytes(payload)
+
+    # text differs, values identical after float32 round-trip
+    assert wire != ref
+    parsed = orjson.loads(wire)["outputs"][0]["data"]
+    ref_parsed = orjson.loads(ref)["outputs"][0]["data"]
+    assert [np.float32(v) for v in parsed] == [np.float32(v) for v in ref_parsed]
+    # the compact form is present, the widened form is not
+    assert b'"0.1"' in wire or b",0.1," in wire or b"[0.1," in wire
+    assert b"0.10000000149011612" not in wire
+
+
+def test_compact_floats_opt_in_smaller_payload(monkeypatch):
+    """The reason to opt in: ~50% smaller FP32 responses."""
+    rng = np.random.default_rng(7)
+    payload = (rng.random(28_000) * 100).astype(np.float32)
+
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    wide = _wire_bytes(payload)
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+    compact = _wire_bytes(payload)
+
+    assert len(compact) < len(wide) * 0.75  # measured ~52%
+
+
+def test_compact_floats_json_mode_unaffected(monkeypatch):
+    """The opt-in only touches python-mode rendering: json-mode
+    (model_dump_json) keeps the list form either way."""
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+    payload = np.array([0.1, 1.5], dtype=np.float32)
+    resp = _response(payload)
+    assert resp.model_dump_json()  # no raise, list path
+    assert isinstance(resp.model_dump(mode="json")["outputs"][0]["data"], list)
+
+
+def test_compact_floats_other_dtypes_unaffected(monkeypatch):
+    """The opt-in only concerns FP32: float64/int/bool render
+    identically in both modes."""
+    import mlserver.codecs.json as _jsoncodec
+
+    for dtype in ("float64", "int32", "bool"):
+        monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+        payload = np.array([1, 2], dtype=dtype)
+        assert _wire_bytes(payload) == _reference_bytes(payload)
+
+
+def test_compact_floats_special_values_unchanged(monkeypatch):
+    """The opt-in changes value reprs only: NaN/inf render null and
+    -0.0 keeps its sign in BOTH modes (special-value handling is
+    mode-independent). The compact leg carries the INTERNAL render
+    context: a flagless dump takes the list path for every dtype,
+    where the compact flag has no effect — only the internal context
+    reaches the native float32 branch the flag governs."""
+    import mlserver.codecs.json as _jsoncodec
+
+    payload = np.array([0.1, np.nan, np.inf, -np.inf, -0.0], dtype=np.float32)
+    td = TensorData(root=payload)
+
+    def _internal_dump():
+        return td.model_dump(
+            exclude_unset=True, context={"_mlserver_internal_render": True}
+        )
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
+    wide = encode_to_json_bytes({"d": _internal_dump()}, native_numpy=True)
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", True)
+    compact = encode_to_json_bytes({"d": _internal_dump()}, native_numpy=True)
+
+    # the compact leg really is compact: the shortest-repr token for
+    # 0.1 replaces the widened form (the mode under test is live)
+    assert b"0.10000000149011612" in wide
+    assert b"0.1" in compact and b"0.10000000149011612" not in compact
+
+    for out in (wide, compact):
+        parsed = orjson.loads(out)["d"]
+        assert parsed[1] is None  # nan -> null
+        assert parsed[2] is None  # inf -> null
+        assert parsed[3] is None  # -inf -> null
+        assert parsed[4] == 0.0 and str(parsed[4]) == "-0.0"  # sign kept
+    assert b"-0.0" in wide and b"-0.0" in compact
 
 
 @pytest.mark.parametrize("special", [np.nan, -np.nan, np.inf, -np.inf])
@@ -502,7 +613,9 @@ def test_sse_encode_handles_exotic_roots(root):
     assert b"data: " in event.encode()
 
 
-def test_float32_bridge_renders_widened_form_through_model_dump():
+def test_float32_bridge_renders_widened_form_through_model_dump(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """The float32-to-float64 byte-identity bridge, exercised through
     the full TensorData path: a float32 root containing a value whose
     shortest text differs from its widened form (0.1) must render the
@@ -517,6 +630,13 @@ def test_float32_bridge_renders_widened_form_through_model_dump():
     # Python floats (the widened form), so the token assertion below
     # would pass even without the bridge. Assert the dumped buffer is
     # float64 BEFORE the byte comparison.
+    # Compact-float mode must be OFF BEFORE the dump: model_dump
+    # reads the flag at dump time (True keeps the float32 root, False
+    # runs the widening bridge), so a polluted process default would
+    # fail the dtype assertion before the test's monkeypatch takes effect.
+    import mlserver.codecs.json as _jsoncodec
+
+    monkeypatch.setattr(_jsoncodec._CompactFloatsFlag, "_default", False)
     native_dumped = native.model_dump(
         exclude_unset=True, context={"_mlserver_internal_render": True}
     )

@@ -40,6 +40,7 @@ from .messages import (
     ModelResponseMessage,
     ModelLoadSettlementMessage,
 )
+from ..codecs.json import json_compact_floats_scope, set_json_compact_floats
 from .utils import terminate_queue, END_OF_QUEUE
 from .logging import logger
 from .errors import WorkerError
@@ -145,6 +146,11 @@ class Worker(Process):
         return self.__executor
 
     def run(self):
+        # The compact-FP32 opt-in must match the serving processes:
+        # workers can end up serialising responses themselves.
+
+        set_json_compact_floats(self._settings.rest_json_compact_floats)
+
         ctx = nullcontext()
         if self._env:
             ctx = self._env
@@ -278,40 +284,46 @@ class Worker(Process):
             )
 
             method = getattr(model, request.method_name)
-            with model_context(model.settings):
-                if (
-                    _execution_logger.isEnabledFor(logging.DEBUG)
-                    and request.method_name == "predict"
-                    and request.method_args
-                    and isinstance(request.method_args[0], InferenceRequest)
-                ):
-                    identity = {
-                        "message": request.id,
-                        "request": request.method_args[0].id,
-                        "model": model.name,
-                        "version": model.version,
-                        "pid": os.getpid(),
-                    }
+            # Scope the compact-floats override (read from the envelope
+            # field, never method_kwargs) around the prediction so the
+            # codec's size gate sees it.
+            with json_compact_floats_scope(request.compact_floats):
+                with model_context(model.settings):
+                    if (
+                        _execution_logger.isEnabledFor(logging.DEBUG)
+                        and request.method_name == "predict"
+                        and request.method_args
+                        and isinstance(request.method_args[0], InferenceRequest)
+                    ):
+                        identity = {
+                            "message": request.id,
+                            "request": request.method_args[0].id,
+                            "model": model.name,
+                            "version": model.version,
+                            "pid": os.getpid(),
+                        }
 
-                    def observe(event: str) -> None:
-                        _execution_logger.debug(
-                            "worker_execution %s",
-                            json.dumps(dict(identity, event=event, ns=monotonic_ns())),
-                        )
+                        def observe(event: str) -> None:
+                            _execution_logger.debug(
+                                "worker_execution %s",
+                                json.dumps(
+                                    dict(identity, event=event, ns=monotonic_ns())
+                                ),
+                            )
 
-                    observe("started")
-                    try:
+                        observe("started")
+                        try:
+                            return_value = await method(
+                                *request.method_args, **request.method_kwargs
+                            )
+                        except BaseException:
+                            observe("raised")
+                            raise
+                        observe("returned")
+                    else:
                         return_value = await method(
                             *request.method_args, **request.method_kwargs
                         )
-                    except BaseException:
-                        observe("raised")
-                        raise
-                    observe("returned")
-                else:
-                    return_value = await method(
-                        *request.method_args, **request.method_kwargs
-                    )
             return ModelResponseMessage(id=request.id, return_value=return_value)
         except (Exception, CancelledError) as e:
             logger.exception(
