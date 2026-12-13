@@ -107,14 +107,33 @@ def encode_inference_response(
 def decode_request_input(
     request_input: RequestInput,
     metadata_inputs: dict[str, MetadataTensor] = {},
+    default_codec: InputCodecLike | None = None,
 ) -> Any | None:
+    """Decode one request input, selecting its codec in the canonical
+    order: explicit parameters, model metadata, an EXISTING decoded
+    value (it reflects the codec actually selected earlier, so it wins
+    over the caller's default — re-decoding through a different
+    contract would fail where the first decode succeeded), the
+    CALLER'S default codec (scoped to this call — its result is
+    returned directly, never cached), then the no-codec None.
+    """
     input_metadata = metadata_inputs.get(request_input.name)
     content_type = _get_content_type(request_input, input_metadata)
     if content_type is None:
-        return None
+        if has_decoded(request_input):
+            return get_decoded(request_input)
+        if default_codec is not None:
+            return default_codec.decode_input(request_input)
 
     codec = find_input_codec(content_type)
     if codec is None:
+        # Unregistered content_type: the canonical selection order in the
+        # docstring applies — a None lookup must not preempt the existing
+        # decode or the caller's default.
+        if has_decoded(request_input):
+            return get_decoded(request_input)
+        if default_codec is not None:
+            return default_codec.decode_input(request_input)
         return None
 
     decoded_payload = codec.decode_input(request_input)
@@ -127,16 +146,23 @@ def decode_inference_request(
     model_settings: ModelSettings | None = None,
     metadata_inputs: dict[str, MetadataTensor] = {},
 ) -> Any | None:
+    # A request codec (metadata-selected below) OWNS the input
+    # decode: Input-level explicit/metadata selectors still run (an
+    # input selector outranks the request codec) and populate the
+    # cache the request codecs read.
+    request_content_type = _get_content_type(inference_request, model_settings)
+    request_codec = (
+        find_request_codec(request_content_type)
+        if request_content_type is not None
+        else None
+    )
     for request_input in inference_request.inputs:
         decode_request_input(request_input, metadata_inputs)
 
-    request_content_type = _get_content_type(inference_request, model_settings)
-    if request_content_type is not None:
-        codec = find_request_codec(request_content_type)
-        if codec is not None:
-            decoded_payload = codec.decode_request(inference_request)
-            _save_decoded(inference_request, decoded_payload)
-            return decoded_payload
+    if request_codec is not None:
+        decoded_payload = request_codec.decode_request(inference_request)
+        _save_decoded(inference_request, decoded_payload)
+        return decoded_payload
 
     return inference_request
 

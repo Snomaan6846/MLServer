@@ -10,6 +10,7 @@ from ..codecs.numpy import (
     LOGICAL_BYTES_ELEMENTS,
     LOGICAL_BYTES_SENTINEL,
     _has_logical_elements,
+    to_dtype,
 )
 from ..types import (
     InferenceRequest,
@@ -186,7 +187,9 @@ def _merge_input_parameters(
     return new_all_params
 
 
-def _merge_data(all_data: list | list[str] | list[bytes]) -> list | str | bytes:
+def _merge_data(
+    all_data: list | list[str] | list[bytes], dtype: "np.dtype | None" = None
+) -> Any:
     sampled_datum = all_data[0]
 
     if isinstance(sampled_datum, str):
@@ -194,6 +197,19 @@ def _merge_data(all_data: list | list[str] | list[bytes]) -> list | str | bytes:
 
     if isinstance(sampled_datum, bytes):
         return b"".join(all_data)  # type: ignore
+
+    # A list-backed entry followed by an ndarray-backed one must
+    # concatenate, not sum — sum() would broadcast the list against
+    # the ndarray ([1,2] + array([3,4]) == [4,6]).
+    if any(isinstance(datum, np.ndarray) for datum in all_data):
+        # Each entry converts to the DECLARED dtype and flattens before
+        # concatenating: numpy's promotion would combine uint64+int64
+        # into float64; JSON requests may carry nested data.
+        if dtype is None:
+            dtype = next(d.dtype for d in all_data if isinstance(d, np.ndarray))
+        return np.concatenate(
+            [np.asarray(datum, dtype=dtype).reshape(-1) for datum in all_data]
+        )
 
     if isinstance(sampled_datum, list):
         return sum(all_data, [])
@@ -279,7 +295,37 @@ class BatchedRequests:
         else:
             all_data = [data for data, _ in entries]
 
-        data = _merge_data(all_data)
+        # The dtype-specific merge needs a valid datatype, but requests
+        # assembled without pydantic validation (the gRPC converters
+        # use InferenceRequest.construct) can carry an invalid one this
+        # far — on failure, re-run the public validation so the error
+        # matches the non-batched path. The dtype is only CONSUMED by
+        # the ndarray branches: plain-list merges (the fast path, every
+        # same-mode list join) skip the O(N) scan to_dtype pays to size
+        # a 'S' width nobody uses.
+        all_lists = all(isinstance(d, list) for d in all_data)
+        try:
+            dtype = None if all_lists else to_dtype(sampled)
+        except (KeyError, ValueError):
+            RequestInput.model_validate(
+                {
+                    "name": sampled.name,
+                    "shape": sampled.shape,
+                    "datatype": sampled.datatype,
+                    "data": _get_data(sampled),
+                }
+            )
+            raise
+
+        if normalized:
+            # Normalized logical byte elements must never pass through
+            # a fixed-width 'S' dtype (it truncates longer elements):
+            # object dtype keeps every element's exact value and
+            # length.
+            dtype = np.dtype(object)
+
+        data = _merge_data(all_data, dtype=dtype)
+
         if normalized:
             all_params[LOGICAL_BYTES_ELEMENTS] = LOGICAL_BYTES_SENTINEL
             # A per-request content_type (e.g. "str") would select that
@@ -365,16 +411,33 @@ class BatchedRequests:
 
         return response_outputs
 
-    def _split_data(self, response_output: ResponseOutput) -> dict[str, Any]:
+    def _split_data(
+        self, response_output: RequestInput | ResponseOutput
+    ) -> dict[str, Any]:
         merged_shape = Shape(response_output.shape)
         element_size = merged_shape.elem_size
         merged_data = _get_data(response_output)
+        if isinstance(merged_data, np.ndarray) and merged_data.ndim > 1:
+            # The splitter works on flat element offsets.
+            if isinstance(merged_data, np.ma.MaskedArray):
+                # MaskedArray's own ravel preserves the mask (asarray
+                # would strip it and expose the fill values).
+                merged_data = merged_data.ravel()
+            else:
+                # np.matrix keeps rank 2 through ravel — asarray +
+                # reshape(-1) always yields flat base storage.
+                merged_data = np.asarray(merged_data).reshape(-1)
         idx = 0
 
         all_data = {}
         # TODO: Don't rely on array to have been flattened
         for internal_id, minibatch_size in self._minibatch_sizes.items():
             data = merged_data[idx : idx + minibatch_size * element_size]
+            if isinstance(data, np.ndarray):
+                # An ndarray slice is a VIEW into the merged buffer:
+                # read-only so in-place mutation fails loudly instead
+                # of corrupting sibling minibatches.
+                data.flags.writeable = False
             idx += minibatch_size * element_size
             all_data[internal_id] = data
 

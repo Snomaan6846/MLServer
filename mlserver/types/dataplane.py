@@ -4,7 +4,7 @@
 from enum import StrEnum
 from typing import Any
 
-from pydantic import ConfigDict, Field, RootModel
+from pydantic import ConfigDict, Field, RootModel, field_validator, model_serializer
 
 from .base import BaseModel
 
@@ -38,9 +38,34 @@ class Parameters(BaseModel):
 
 class TensorData(RootModel[list[Any] | Any]):
     root: list[Any] | Any = Field(..., title="TensorData")
+    # ---- TensorData: delegate to the hand-written companion module ----
+    # All numpy-dependent logic lives in tensordata.py (a real .py file
+    # where mypy, black, and tests apply). The generated methods below
+    # import from it — each import is a getattr on an already-loaded
+    # module (no __all__, no import machinery).
 
     def __iter__(self):
-        return iter(self.root)
+        from .tensordata import tensordata_iter
+
+        return tensordata_iter(self.root)
+
+    def __eq__(self, other: object) -> bool:
+        from .tensordata import tensordata_eq
+
+        return tensordata_eq(self.root, other)
+
+    @field_validator("root", mode="wrap")
+    @classmethod
+    def _keep_ndarray_root(cls, value, handler):
+        from .tensordata import keep_ndarray_root
+
+        return keep_ndarray_root(value, handler)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler, info):
+        from .tensordata import serialize_root
+
+        return serialize_root(self, handler, info)
 
     def __getitem__(self, idx):
         return self.root[idx]

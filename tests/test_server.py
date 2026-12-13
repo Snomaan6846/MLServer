@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from mlserver import MLServer
+from mlserver.model import MLModel
 from mlserver.settings import Settings
 
 
@@ -358,7 +359,7 @@ async def test_stop_rejects_active_load_without_changing_state(
             admission._load_generation,
         )
 
-    async def hook(model):
+    async def hook(model: MLModel) -> MLModel:
         assert asyncio.current_task() in server._model_registry._load_tasks
         before = state()
         for _ in range(2):
@@ -370,7 +371,9 @@ async def test_stop_rejects_active_load_without_changing_state(
             else:
                 raise RuntimeError("reentrant shutdown was not rejected")
             assert state() == before
-            assert asyncio.current_task().cancelling() == 0
+            current = asyncio.current_task()
+            assert current is not None
+            assert current.cancelling() == 0
         return model
 
     start = None
@@ -419,7 +422,7 @@ async def test_reentrant_stop_rejection_keeps_cleanup_failure_visible(
     candidate = SumModel(sum_model_settings)
     cleanup_error = RuntimeError("candidate cleanup failed")
 
-    async def hook(model):
+    async def hook(model: MLModel) -> MLModel:
         await server.stop()
         return model
 
@@ -487,7 +490,7 @@ async def test_load_hook_can_schedule_shutdown_without_awaiting_it(
     cleanup_error = RuntimeError("candidate cleanup failed")
     stops, loads, transports = [], [], []
 
-    async def hook(model):
+    async def hook(model: MLModel) -> MLModel:
         transports.extend(server._server_tasks)
         stops.append(asyncio.create_task(server.stop()))
         return model
@@ -603,7 +606,7 @@ async def test_real_stop_classifies_delegated_preparation(
         monkeypatch.setattr(component, "start", transport)
         monkeypatch.setattr(component, "stop", stop_transport)
 
-    async def hook(model):
+    async def hook(model: MLModel) -> MLModel:
         candidates.append(model)
         load_tasks.extend(server._startup_model_tasks)
         transport_tasks.extend(server._server_tasks)
@@ -628,15 +631,15 @@ async def test_real_stop_classifies_delegated_preparation(
                         failures.append(genuine_error)
                     raise BaseExceptionGroup("hook outcomes", failures)
 
-        async def prepare():
+        async def prepare() -> None:
             await stopping.wait()
             await prepare_model(construct, model.settings, discard)
 
-        async def fail():
+        async def fail() -> None:
             await stopping.wait()
             raise genuine_error
 
-        async def delegate(level):
+        async def delegate(level: int) -> None:
             if level == 0:
                 await prepare()
                 return
@@ -752,7 +755,7 @@ async def test_start_checks_all_startup_load_outcomes(
         monkeypatch.setattr(component, "start", transport)
         monkeypatch.setattr(component, "stop", stop_transport)
 
-    async def hook(model):
+    async def hook(model: MLModel) -> MLModel:
         entered[model.name].set()
         if model.name == "b" and second_outcome == "success":
             return model
@@ -762,6 +765,7 @@ async def test_start_checks_all_startup_load_outcomes(
             await gates[model.name].wait()
             if model.name == "b" and second_outcome == "failed":
                 raise genuine_error
+        return model
 
     server._model_registry._on_model_load.insert(0, hook)
     start = asyncio.create_task(server.start(models))

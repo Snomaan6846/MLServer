@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from typing import Any
 import logging
 import math
 import socket
@@ -74,8 +75,8 @@ def test_preparation_rejects_model_settings_outside_trial(
 
 @pytest.mark.parametrize("mode", ["sync", "thread", "groups"])
 def test_preparation_configures_generated_model_name(
-    tmp_path, preparation_fixture, mode
-):
+    tmp_path: Path, preparation_fixture: Path, mode: str
+) -> None:
     trial = tmp_path / "trial"
     _configure_trial(trial, "cpu", 0, mode, preparation_fixture)
 
@@ -91,7 +92,7 @@ def test_preparation_configures_generated_model_name(
     ) == {"parameters": {}}
 
 
-def scenario(name="A", version="1", **kwargs):
+def scenario(name: str = "A", version: str = "1", **kwargs: Any) -> Scenario:
     tensor = dict(name="total", shape=[1, 1], datatype="FP32", data=[3])
     config = dict(
         rate=4,
