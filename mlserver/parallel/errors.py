@@ -1,3 +1,5 @@
+from asyncio import CancelledError
+
 from fastapi import status
 
 from ..model import MLModel
@@ -22,6 +24,24 @@ class WorkerStop(MLServerError):
         super().__init__(msg, status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+class NoWorkersAvailable(MLServerError):
+    def __init__(self):
+        msg = "No workers are currently available to handle requests."
+        super().__init__(msg, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+class InferencePoolUnavailable(MLServerError):
+    """Raised when an inference pool or pool registry is shutting down."""
+
+    def __init__(self, pool_name: str | None = None):
+        if pool_name is None:
+            msg = "All inference pools are shutting down"
+        else:
+            msg = f"The {pool_name} is shutting down"
+
+        super().__init__(msg, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
 class WorkerError(MLServerError):
     """
     Class used to wrap exceptions raised from the workers.
@@ -32,7 +52,16 @@ class WorkerError(MLServerError):
         https://github.com/SeldonIO/MLServer/issues/881
     """
 
-    def __init__(self, exc: BaseException):
+    def __init__(
+        self,
+        exc: BaseException,
+        *,
+        deadline_expired: bool = False,
+        settlement_pending: bool = False,
+    ):
+        # The parent receives this wrapper across IPC, without the original type.
+        self._interrupted = isinstance(exc, CancelledError) or deadline_expired
+        self._settlement_pending = settlement_pending
         msg = str(exc)
         if isinstance(exc, BaseException):
             exc_class = exc.__class__

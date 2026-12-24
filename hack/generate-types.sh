@@ -33,11 +33,15 @@ _generatePydantic() {
     --custom-template-dir "${ROOT_FOLDER}/hack/templates" \
     --base-class ".base.BaseModel" \
     --disable-timestamp \
-    --target-python-version 3.10 \
+    --target-python-version 3.11 \
     --use-standard-collections \
     --use-union-operator \
     --disable-future-imports
 }
 
-_generatePB "$TARGET"
+# The repository RPCs are defined in dataplane.proto. The model_repository
+# target generates the REST models only.
+if [[ "$TARGET" != "model_repository" ]]; then
+  _generatePB "$TARGET"
+fi
 _generatePydantic "$TARGET"

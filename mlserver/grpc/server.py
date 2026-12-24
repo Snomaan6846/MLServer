@@ -7,10 +7,12 @@ from ..settings import Settings
 from ..tracing import get_tracer_provider
 
 from .servicers import InferenceServicer
-from .model_repository import ModelRepositoryServicer
 from .dataplane_pb2_grpc import add_GRPCInferenceServiceServicer_to_server
-from .model_repository_pb2_grpc import add_ModelRepositoryServiceServicer_to_server
-from .interceptors import LoggingInterceptor, PromServerInterceptor
+from .interceptors import (
+    InferenceInputInterceptor,
+    LoggingInterceptor,
+    PromServerInterceptor,
+)
 from .logging import logger
 
 from opentelemetry.instrumentation.grpc import aio_server_interceptor, filters
@@ -32,17 +34,16 @@ class GRPCServer:
 
     def _create_server(self):
         self._inference_servicer = InferenceServicer(
-            self._data_plane, self._model_repository_handlers
+            self._data_plane,
+            self._model_repository_handlers,
+            raw_input_buffers=self._settings.grpc_raw_input_buffers,
         )
-        self._model_repository_servicer = ModelRepositoryServicer(
-            self._model_repository_handlers
-        )
-
         self._interceptors = []
 
-        if self._settings.debug:
-            # If debug, enable access logs
-            self._interceptors = [LoggingInterceptor()]
+        if self._settings.access_log:
+            self._interceptors = [
+                LoggingInterceptor(skip_health=not self._settings.debug)
+            ]
 
         if self._settings.metrics_endpoint:
             self._interceptors.append(
@@ -59,6 +60,9 @@ class GRPCServer:
                     filters.full_method_name(
                         "/inference.GRPCInferenceService/ServerReady"
                     ),
+                    filters.full_method_name(
+                        "/inference.GRPCInferenceService/ModelReady"
+                    ),
                 )
             )
 
@@ -67,6 +71,9 @@ class GRPCServer:
                     tracer_provider=tracer_provider, filter_=excluded_urls
                 )
             )
+
+        if self._settings.inference_input_budget_bytes is not None:
+            self._interceptors.append(InferenceInputInterceptor(self._data_plane))
 
         self._server = aio.server(
             ThreadPoolExecutor(max_workers=DefaultGrpcWorkers),
@@ -77,10 +84,6 @@ class GRPCServer:
         add_GRPCInferenceServiceServicer_to_server(
             self._inference_servicer, self._server
         )
-        add_ModelRepositoryServiceServicer_to_server(
-            self._model_repository_servicer, self._server
-        )
-
         self._server.add_insecure_port(
             f"{self._settings.host}:{self._settings.grpc_port}"
         )
@@ -120,6 +123,8 @@ class GRPCServer:
         await self._server.wait_for_termination()
 
     async def stop(self, sig: int | None = None):
+        if not hasattr(self, "_server"):
+            return
         logger.info("Waiting for gRPC server shutdown")
         # TODO: Read from config
         await self._server.stop(grace=5)

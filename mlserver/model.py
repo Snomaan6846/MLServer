@@ -1,5 +1,5 @@
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncIterator, Callable, Collection
+from typing import TYPE_CHECKING, Any
 
 from .codecs import (
     encode_response_output,
@@ -12,6 +12,7 @@ from .codecs import (
     RequestCodecLike,
 )
 from .codecs.errors import CodecNotFound
+from .logging import get_log_level
 from .settings import ModelSettings
 from .types import (
     InferenceRequest,
@@ -25,6 +26,9 @@ from .types import (
 from .types import (
     Parameters,
 )
+
+if TYPE_CHECKING:
+    from .parallel.dispatcher import Dispatcher
 
 
 def _generate_metadata_index(
@@ -47,23 +51,56 @@ class MLModel:
     with ML models.
     """
 
+    # A replacement must revoke bound HTTP routes before old cleanup can suspend.
+    _retire_routes: tuple[Callable[[], None], ...] = ()
+    _pending_worker_swaps: Collection[object] = ()
+    _dispatcher: "Dispatcher | None" = None
+
     def __init__(self, settings: ModelSettings):
         self._settings = settings
+        self._on_load_failed: Callable[[], None] = lambda: None
         self._inputs_index: dict[str, MetadataTensor] = {}
 
         self._inputs_index = _generate_metadata_index(self._settings.inputs)
         self._outputs_index = _generate_metadata_index(self._settings.outputs)
 
         self.ready = False
+        self._preparing = False
+        self._mlserver_log_level = get_log_level()
+        self._configure_framework_logger()
+
+    @property
+    def _is_loaded(self) -> bool:
+        # A runtime may set ready while its load coroutine is still running.
+        return self.ready and not self._preparing
+
+    @property
+    def _is_serving(self) -> bool:
+        """Whether this model currently has confirmed capacity for inference."""
+        return self._is_loaded
+
+    def _configure_framework_logger(self) -> None:
+        """Configure framework-specific logging to match MLServer's log level.
+
+        Override in runtime subclasses. Called automatically during ``__init__``
+        after ``self._mlserver_log_level`` is set from the effective MLServer
+        logger level.
+
+        Most runtimes configure the framework directly in this hook using
+        ``self._mlserver_log_level`` or ``get_log_level()``. When the framework
+        only accepts log settings at object construction time, map the level to
+        the required representation, store it on ``self``, and apply it in
+        ``load()``.
+        """
+        pass
 
     async def load(self) -> bool:
         """
         Method responsible for loading the model from a model artefact.
-        This method will be called on each of the parallel workers (when
-        :doc:`parallel inference </user-guide/parallel-inference>`) is
-        enabled).
-        Its return value will represent the model's readiness status.
-        A return value of ``True`` will mean the model is ready.
+        For a model using :doc:`parallel inference </user-guide/parallel-inference>`,
+        MLServer calls this method on each worker in the model's pool.
+        A return value of ``True`` means runtime loading succeeded. Public
+        readiness of a parallel model also requires an eligible worker.
 
         **This method can be overriden to implement your custom load
         logic.**
@@ -77,6 +114,12 @@ class MLModel:
 
         **This method can be overriden to implement your custom inference
         logic.**
+
+        For in-process inference, client cancellation reaches this coroutine.
+        If native work can continue after cancellation, use
+        `mlserver.inference_lifetime.finish_inference` around that work to
+        retain the model until it finishes. Worker-backed execution stays
+        owned until its response, confirmed non-delivery, or confirmed worker exit.
         """
         raise NotImplementedError("predict() method not implemented")
 
@@ -84,22 +127,35 @@ class MLModel:
         self, payloads: AsyncIterator[InferenceRequest]
     ) -> AsyncIterator[InferenceResponse]:
         """
-        Method responsible for running generation on the model, streaming a set
-        of responses back to the client.
+        By default, run :meth:`predict` on the first request and yield its
+        response. For a model using parallel inference, the fallback sends that
+        request to a worker.
 
+        Override this method to implement custom streaming. To use that
+        implementation, run the model in the main server process.
 
-        **This method can be overriden to implement your custom inference
-        logic.**
+        Put awaited finalizers inside
+        ``mlserver.inference_lifetime.inference_cleanup()``. This protects
+        cleanup reached during normal iteration as well as cancellation, in
+        the iterator's own task. Keep generation and yields outside that scope.
+        Unmarked code awaited during iteration remains cancellable.
         """
-        yield await self.predict((await payloads.__anext__()))
+        payload = await anext(payloads)
+        yield await self.predict(payload)
+
+    def _load_complete(self) -> None:
+        """Internal notification after all registry load hooks have succeeded."""
+
+    def _load_failed(self) -> None:
+        """Internal notification that registry preparation was abandoned."""
+        self._on_load_failed()
 
     async def unload(self) -> bool:
         """
         Method responsible for unloading the model, freeing any resources (e.g.
         CPU memory, GPU memory, etc.).
-        This method will be called on each of the parallel workers (when
-        :doc:`parallel inference </user-guide/parallel-inference>`) is
-        enabled).
+        For a model using :doc:`parallel inference </user-guide/parallel-inference>`,
+        MLServer calls this method on each worker in the model's pool.
         A return value of ``True`` will mean the model is now unloaded.
 
         **This method can be overriden to implement your custom unload

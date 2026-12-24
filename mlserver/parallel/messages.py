@@ -39,9 +39,27 @@ class ModelResponseMessage(Message):
     exception: Exception | CancelledError | None = None
 
 
+class ModelLoadSettlementMessage(Message):
+    """Internal load outcome or ordered worker-exit marker for diagnostics."""
+
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True,
+    )
+
+    exception: Exception | CancelledError | None = None
+    interrupted: bool = False
+    # The parent uses this to retire a deferred obligation when a worker exits
+    # before it can send its final preparation result.
+    worker_pid: int | None = None
+
+
 class ModelUpdateMessage(Message):
     update_type: ModelUpdateType
     serialised_model_settings: str
+    rollback: bool = False
+    # The normal response ID is rewritten per worker. This private correlation
+    # remains the broadcast ID for a deferred worker-load settlement.
+    settlement_id: str | None = None
 
     def __init__(self, *args, **kwargs):
         model_settings = kwargs.pop("model_settings", None)

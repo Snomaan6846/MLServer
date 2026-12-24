@@ -1,4 +1,4 @@
-ARG BASE_IMAGE="quay.io/aipcc/base-images/cpu:3.5@sha256:bf203809f20a6f85230a45cc1b8735a1c9327ec3e488f9665569f89f7891afd6"
+ARG BASE_IMAGE="quay.io/aipcc/base-images/cpu-torch2.15-el9.8@sha256:a165259add7d9562964932b3256aa51ec7bd3c767e5633e6aced1bb9d2e7550c"
 # Space-separated list of runtime import paths
 ARG TRUSTED_RUNTIMES="mlserver_lightgbm.LightGBMModel mlserver_onnx.OnnxModel mlserver_sklearn.SKLearnModel mlserver_xgboost.XGBoostModel"
 
@@ -28,8 +28,8 @@ COPY requirements/requirements-cpu.txt requirements/requirements-cpu.txt
 RUN pip install --no-deps --require-hashes -r requirements/requirements-cpu.txt && \
     rm -rf /root/.cache/pip
 
-COPY ./licenses/license.txt .
-COPY ./licenses/license.txt /licenses/
+COPY ./licenses/cpu/license.txt .
+COPY ./licenses/cpu/license.txt /licenses/
 
 # Generate trusted-runtimes.json with only installed runtimes
 RUN env TRUSTED_RUNTIMES="$TRUSTED_RUNTIMES" python3 <<'EOF'

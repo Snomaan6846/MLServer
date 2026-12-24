@@ -28,7 +28,59 @@ The stub method for streaming to be used by the client is `ModelStreamInfer`.
 
 ## Limitation
 
-There are three main limitations of the streaming support in MLServer:
+Streaming has the following requirements.
 
-- the `parallel_workers` setting should be set to `0` to disable distributed workers (to be addressed in future releases)
+- Run models that use a custom `predict_stream` implementation in the main
+  server process. Set model-level `parallel_workers` to `0` to opt that model
+  out, or set server-level `parallel_workers` to `0` to disable parallel
+  inference for all models. For a parallel model, the built-in streaming
+  fallback passes the first input to a worker's `predict` method and yields
+  one response.
 - for REST, the `gzip_enabled` setting should be set to `false` to disable GZIP compression, as streaming is not compatible with GZIP compression (see issue [here]( https://github.com/encode/starlette/issues/20#issuecomment-704106436))
+
+MLServer advances and closes each custom stream in the same asyncio task.
+When a client disconnects, cancellation reaches the generator and the model
+stays loaded through explicit iterator close. A generator can also enter its
+`finally` block during normal iteration, before cancellation. Declare awaited
+finalizers with `mlserver.inference_lifetime.inference_cleanup()` to protect
+that cleanup in the iterator's own task:
+
+```python
+from mlserver.inference_lifetime import inference_cleanup
+
+async def responses():
+    try:
+        async for response in generate():
+            yield response
+    finally:
+        with inference_cleanup():
+            await release_model_resources()
+```
+
+Keep generation and yields outside that scope. Unmarked code awaited during
+iteration remains cancellable, including an unmarked `finally` block.
+For work that continues after
+coroutine cancellation, such as a prediction or cleanup offloaded with
+`asyncio.to_thread`, custom streams can use
+`mlserver.inference_lifetime.finish_inference(awaitable)` to retain the model
+until that work settles. The built-in streaming fallback uses the same
+cancellation and execution ownership as `predict`. Worker-backed predictions
+remain tracked by the dispatcher until execution settles.
+
+Async iterators returned by model-registered custom REST endpoints in a
+`StreamingResponse` follow the same cleanup ownership rule. Cancelling the HTTP
+request or disconnecting cancels cooperative generation; model unload or
+replacement still waits for declared iterator cleanup. Synchronous response iterators keep
+Starlette's shielded thread behavior. Disconnect monitoring begins once the request
+body has been consumed, preserving lazy request-body reads. Detached native work
+inside an async iterator
+still needs `finish_inference` when it can outlive coroutine cancellation.
+
+After the shutdown inference drain window expires, MLServer stops response
+production and the workers, then joins retained inference and iterator cleanup
+for up to `shutdown_cleanup_timeout` seconds (default 60). The CLI keeps its
+event loop alive during this phase. Resource shutdown errors or expiry of this
+window fail shutdown. This setting bounds the server's cleanup wait, not CLI or
+process termination. On exit, `asyncio.run()` still cancels and joins pending
+tasks; a finalizer that defers cancellation can keep the CLI alive beyond the
+timeout.

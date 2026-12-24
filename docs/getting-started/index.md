@@ -297,7 +297,7 @@ Our movies are 98.6691% similar
 Let's decompose what just happened.
 
 The `URL` for our service might seem a bit odd if you've never heard of the
-[V2/Open Inference Protocol (OIP)](https://docs.seldon.io/projects/seldon-core/en/latest/reference/apis/v2-protocol.html).
+[V2/Open Inference Protocol (OIP)](https://kserve.github.io/website/docs/concepts/architecture/data-plane/v2-protocol).
 This protocol is a set of specifications that allows machine learning models to be shared and deployed in a
 standardized way. This protocol enables the use of machine learning models on a variety of platforms and
 devices without requiring changes to the model or its code. The OIP is useful because it allows us
@@ -333,19 +333,10 @@ To learn more about the OIP and how MLServer content types work, please have a l
 
 ## 05 Creating Model Replicas
 
-Say you need to meet the demand of a high number of users and one model might not be enough, or is not using
-all of the resources of the virtual machine instance it was allocated to. What we can do in this case is
-to create multiple replicas of our model to increase the throughput of the requests that come in. This
-can be particularly useful at the peak times of our server. To do this, we need to tweak the settings of
-our server via the `settings.json` file. In it, we'll add the number of independent models we want to
-have to the parameter `"parallel_workers": 3`.
-
-Let's stop our server, change the settings of it, start it again, and test it.
-
+Stop the server and create `similarity_model/settings.json` with the
+following content. If the file already exists, add the setting to it.
 
 ```json
-# similarity_model/settings.json
-
 {
     "parallel_workers": 3
 }
@@ -358,10 +349,13 @@ mlserver start similarity_model
 
 ![multiplemodels](../assets/multiple_models.png)
 
-As you can see in the output of the terminal in the picture above, we now have 3 models running in
-parallel. The reason you might see 4 is because, by default, MLServer will print the name of the
-initialized model if it is one or more, and it will also print one for each of the replicas
-specified in the settings.
+The default pool has three worker processes, each with a copy of
+`doc-sim-model`. The example log above shows four successful load messages.
+Three come from the workers, and the main server logs one when it registers
+the model for serving.
+
+See [Parallel Inference](../user-guide/parallel-inference.md#model-groups-and-worker-sizing)
+for how to compare worker counts at a fixed load.
 
 Let's get a few more [twin films examples](https://en.wikipedia.org/wiki/Twin_films) to test our
 server. Get as creative as you'd like. 💡
@@ -486,15 +480,11 @@ docker run -it --rm -p 8080:8080 fancy_ml_service
 ```
 
 Now that you have a packaged and fully-functioning microservice with our model, we could deploy our container
-to a production serving platform like [Seldon Core](https://docs.seldon.io/projects/seldon-core/en/latest/#),
+to a production serving platform like [KServe](https://kserve.github.io/website/),
 or via different offerings available through the many cloud providers out there (e.g. AWS Lambda, Google
-Cloud Run, etc.). You could also run this image on KServe, a Kubernetes native tool for model serving, or
-anywhere else where you can bring your docker image with you.
+Cloud Run, etc.). You could also run this image anywhere else where you can bring your docker image with you.
 
 To learn more about MLServer and the different ways in which you can use it, head over to the
 [examples](https://mlserver.readthedocs.io/en/latest/examples/index.html) section
 or the [user guide](https://mlserver.readthedocs.io/en/latest/user-guide/index.html). To learn about
 some of the deployment options available, head over to the docs [here](https://mlserver.readthedocs.io/en/stable/user-guide/deployment/index.html).
-
-To keep up to date with what we are up to at Seldon, make sure you join our
-[Slack community](https://join.slack.com/t/seldondev/shared_invite/zt-vejg6ttd-ksZiQs3O_HOtPQsen_labg).

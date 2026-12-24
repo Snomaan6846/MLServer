@@ -1,4 +1,5 @@
 import grpc
+from contextlib import aclosing
 
 from . import dataplane_pb2 as pb
 from .dataplane_pb2_grpc import GRPCInferenceServiceServicer
@@ -26,11 +27,15 @@ from collections.abc import AsyncIterator
 
 class InferenceServicer(GRPCInferenceServiceServicer):
     def __init__(
-        self, data_plane: DataPlane, model_repository_handlers: ModelRepositoryHandlers
+        self,
+        data_plane: DataPlane,
+        model_repository_handlers: ModelRepositoryHandlers,
+        raw_input_buffers: bool = False,
     ):
         super().__init__()
         self._data_plane = data_plane
         self._model_repository_handlers = model_repository_handlers
+        self._raw_input_buffers = raw_input_buffers
 
     async def ServerLive(
         self, request: pb.ServerLiveRequest, context
@@ -80,7 +85,9 @@ class InferenceServicer(GRPCInferenceServiceServicer):
         self, request: pb.ModelInferRequest, context: grpc.ServicerContext
     ) -> pb.ModelInferResponse:
         use_raw = InferenceServicer._GetReturnRaw(request)
-        payload = self._InsertHeaders(request, context)
+        payload = self._InsertHeaders(
+            request, context, use_buffers=self._raw_input_buffers
+        )
         result = await self._data_plane.infer(
             payload=payload, name=request.model_name, version=request.model_version
         )
@@ -93,19 +100,27 @@ class InferenceServicer(GRPCInferenceServiceServicer):
         requests_stream: AsyncIterator[pb.ModelInferRequest],
         context: grpc.ServicerContext,
     ) -> AsyncIterator[pb.ModelInferResponse]:
-        async for request in requests_stream:
-            break
+        try:
+            request = await anext(requests_stream)
+        except StopAsyncIteration:
+            return
 
         use_raw = InferenceServicer._GetReturnRaw(request)
         payloads = self._PayloadsMetadataGenerator(request, requests_stream, context)
 
-        async for result in self._data_plane.infer_stream(
+        stream = self._data_plane.infer_stream(
             payloads=payloads, name=request.model_name, version=request.model_version
-        ):
-            response = ModelInferResponseConverter.from_types(result, use_raw=use_raw)
-            yield response
+        )
+        result = None
+        async with aclosing(stream):
+            async for result in stream:
+                response = ModelInferResponseConverter.from_types(
+                    result, use_raw=use_raw
+                )
+                yield response
 
-        self._SetTrailingMetadata(result, context)
+        if result is not None:
+            self._SetTrailingMetadata(result, context)
 
     async def _PayloadsMetadataGenerator(
         self,
@@ -125,9 +140,19 @@ class InferenceServicer(GRPCInferenceServiceServicer):
         return True if request.raw_input_contents else False
 
     def _InsertHeaders(
-        self, request: pb.ModelInferRequest, context: grpc.ServicerContext
+        self,
+        request: pb.ModelInferRequest,
+        context: grpc.ServicerContext,
+        use_buffers: bool = False,
     ) -> InferenceRequest:
-        payload = ModelInferRequestConverter.to_types(request)
+        if use_buffers:
+            from .buffers import convert_request
+
+            payload = convert_request(request)
+        else:
+            # Streaming retains the original public tensor representation.
+            # The compact path was measured for unary NumPy-backed inference.
+            payload = ModelInferRequestConverter.to_types(request)
         request_headers = to_headers(context)
         insert_headers(payload, request_headers)
         return payload
@@ -145,7 +170,7 @@ class InferenceServicer(GRPCInferenceServiceServicer):
     ) -> pb.RepositoryIndexResponse:
         payload = RepositoryIndexRequestConverter.to_types(request)
         index = await self._model_repository_handlers.index(payload)
-        return RepositoryIndexResponseConverter.from_types(index)  # type: ignore
+        return RepositoryIndexResponseConverter.from_types(index)
 
     @handle_mlserver_error
     async def RepositoryModelLoad(

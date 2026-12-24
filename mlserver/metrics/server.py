@@ -61,7 +61,7 @@ class MetricsServer:
             {
                 "host": self._settings.host,
                 "port": self._settings.metrics_port,
-                "access_log": self._settings.debug,
+                "access_log": self._settings.access_log,
             }
         )
 
@@ -79,4 +79,5 @@ class MetricsServer:
             sig = signal.SIGINT
 
         await stop_metrics(self._settings, os.getpid())
-        self._server.handle_exit(sig=sig, frame=None)
+        if hasattr(self, "_server"):
+            self._server.handle_exit(sig=sig, frame=None)

@@ -1,6 +1,8 @@
 import asyncio
+import os
 import random
 import string
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -65,6 +67,43 @@ class SumModel(MLModel):
         return response
 
 
+BLOCKED_PREDICTION_VALUE = 987654
+
+
+class ControlledSumModel(SumModel):
+    """Sum runtime with opt-in controls for W3 worker and publication tests."""
+
+    async def load(self) -> bool:
+        params = self.settings.parameters
+        extra = (params.extra or {}) if params else {}
+        barrier = extra.get("runtime_load_barrier")
+        if barrier:
+            path = Path(barrier)
+            (path / "entered").touch()
+            while not (path / "release").exists():
+                await asyncio.sleep(0.01)
+        return await super().load()
+
+    async def predict(self, payload: InferenceRequest) -> InferenceResponse:
+        params = self.settings.parameters
+        extra = (params.extra or {}) if params else {}
+        barrier = extra.get("runtime_predict_barrier")
+        if barrier and BLOCKED_PREDICTION_VALUE in self.decode(payload.inputs[0]):
+            path = Path(barrier)
+            (path / "entered").touch()
+            while not (path / "release").exists():
+                await asyncio.sleep(0.01)
+
+        response = await super().predict(payload)
+        response.outputs[0].name = extra.get("runtime_output_name", "total")
+        if (
+            payload.id is not None
+            and extra.get("unserializable_response") == payload.id
+        ):
+            response.parameters = Parameters(unserializable=lambda: None)
+        return response
+
+
 class TextModel(MLModel):
     async def predict(self, payload: InferenceRequest) -> InferenceResponse:
         text = StringCodec.decode_input(payload.inputs[0])[0]
@@ -111,9 +150,44 @@ class ErrorModel(MLModel):
 
     async def load(self) -> bool:
         if self._settings.parameters:
+            barrier = (self._settings.parameters.extra or {}).get(
+                "runtime_load_barrier"
+            )
+            if barrier:
+                path = Path(barrier)
+                (path / f"runtime-entered-{os.getpid()}").touch()
+                while not (path / f"runtime-release-{os.getpid()}").exists():
+                    await asyncio.sleep(0.01)
+
+            if getattr(self._settings.parameters, "load_cancelled", False):
+                raise asyncio.CancelledError()
+
             load_error = getattr(self._settings.parameters, "load_error", False)
             if load_error:
                 raise MLServerError(self.error_message)
+
+            if getattr(self._settings.parameters, "load_timeout", False):
+                raise TimeoutError("runtime artifact read timed out")
+
+            load_returns_false = getattr(
+                self._settings.parameters, "load_returns_false", False
+            )
+            if load_returns_false:
+                return False
+
+        return True
+
+    async def unload(self) -> bool:
+        if self._settings.parameters:
+            unload_error = getattr(self._settings.parameters, "unload_error", False)
+            if unload_error:
+                raise MLServerError(self.error_message)
+
+            unload_returns_false = getattr(
+                self._settings.parameters, "unload_returns_false", False
+            )
+            if unload_returns_false:
+                return False
 
         return True
 

@@ -48,6 +48,7 @@ _ORIGINAL_PYTHONHOME = None
 TEST_ONLY_EXTRA_IMPLEMENTATIONS = {
     # Core repo test fixtures.
     "tests.fixtures.SumModel",
+    "tests.fixtures.ControlledSumModel",
     "tests.fixtures.SlowModel",
     "tests.fixtures.SimpleModel",
     "tests.fixtures.ErrorModel",
@@ -58,7 +59,6 @@ TEST_ONLY_EXTRA_IMPLEMENTATIONS = {
     "tests.metrics.test_custom.CustomMetricsModel",
     "fixtures.SumModel",
     "env_models.DummySKLearnModel",
-    "runtimes.alibi-explain.tests.helpers.tf_model.TFMNISTModel",
 }
 
 

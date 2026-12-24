@@ -1,14 +1,154 @@
+import logging
 import os
+import signal
 import sys
 import pytest
 import json
 from unittest.mock import patch
+from pydantic import ValidationError
 
 from mlserver.settings import CORSSettings, Settings, ModelSettings, ModelParameters
 from mlserver.repository import DEFAULT_MODEL_SETTINGS_FILENAME
 import mlserver.settings as mlserver_settings
 
 from .conftest import TESTDATA_PATH, TESTS_PATH
+
+
+def test_negative_server_worker_count_is_rejected():
+    with pytest.raises(ValidationError, match="parallel_workers"):
+        Settings(parallel_workers=-1)
+
+
+def test_shutdown_drain_timeout_is_independent(monkeypatch):
+    monkeypatch.delenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", raising=False)
+    monkeypatch.setenv("MLSERVER_MODEL_OPERATION_TIMEOUT", "300")
+    assert Settings(_env_file=None).shutdown_drain_timeout == 60
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", "2.5")
+    settings = Settings(_env_file=None)
+    assert settings.shutdown_drain_timeout == 2.5
+    assert settings.model_operation_timeout == 300
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_shutdown_drain_timeout_requires_positive_finite_seconds(value):
+    with pytest.raises(ValidationError, match="shutdown_drain_timeout"):
+        Settings(shutdown_drain_timeout=value)
+
+
+def test_shutdown_cleanup_timeout_is_independent(monkeypatch):
+    monkeypatch.delenv("MLSERVER_SHUTDOWN_CLEANUP_TIMEOUT", raising=False)
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_DRAIN_TIMEOUT", "0.5")
+    monkeypatch.setenv("MLSERVER_MODEL_OPERATION_TIMEOUT", "300")
+    assert Settings(_env_file=None).shutdown_cleanup_timeout == 60
+    monkeypatch.setenv("MLSERVER_SHUTDOWN_CLEANUP_TIMEOUT", "2.5")
+    settings = Settings(_env_file=None)
+    assert settings.shutdown_cleanup_timeout == 2.5
+    assert settings.shutdown_drain_timeout == 0.5
+    assert settings.model_operation_timeout == 300
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_shutdown_cleanup_timeout_requires_positive_finite_seconds(value):
+    with pytest.raises(ValidationError, match="shutdown_cleanup_timeout"):
+        Settings(shutdown_cleanup_timeout=value)
+
+
+def test_model_settings_rejects_empty_name():
+    with pytest.raises(ValidationError):
+        ModelSettings(name="", implementation="tests.fixtures.SumModel")
+
+
+def test_model_settings_rejects_whitespace_name():
+    with pytest.raises(ValidationError):
+        ModelSettings(name="   ", implementation="tests.fixtures.SumModel")
+
+
+def test_model_settings_requires_name_when_loaded_from_environment(monkeypatch):
+    monkeypatch.delenv("MLSERVER_MODEL_NAME", raising=False)
+    monkeypatch.setenv("MLSERVER_MODEL_IMPLEMENTATION", "tests.fixtures.SumModel")
+
+    with pytest.raises(ValidationError):
+        ModelSettings()
+
+
+def test_model_settings_parse_file_derives_name_from_directory(tmp_path):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+    assert model_settings._source == str(settings_path)
+
+
+def test_model_settings_parse_file_derives_name_for_empty_name(tmp_path, monkeypatch):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": "", "implementation": "tests.fixtures.SumModel"})
+    )
+    monkeypatch.delenv("MLSERVER_MODEL_NAME", raising=False)
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+
+
+def test_model_settings_parse_file_rejects_whitespace_environment_name(
+    tmp_path, monkeypatch
+):
+    settings_path = tmp_path / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+    monkeypatch.setenv("MLSERVER_MODEL_NAME", "   ")
+
+    with pytest.raises(ValidationError):
+        ModelSettings.parse_file(str(settings_path))
+
+
+def test_model_settings_parse_file_empty_name_uses_directory_with_valid_env(
+    tmp_path, monkeypatch
+):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": "", "implementation": "tests.fixtures.SumModel"})
+    )
+    monkeypatch.setenv("MLSERVER_MODEL_NAME", "environment-model")
+
+    model_settings = ModelSettings.parse_file(str(settings_path))
+
+    assert model_settings.name == model_dir.name
+
+
+def test_model_settings_parse_file_derives_name_for_relative_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    settings_path = tmp_path / "model-settings.json"
+    settings_path.write_text(json.dumps({"implementation": "tests.fixtures.SumModel"}))
+
+    model_settings = ModelSettings.parse_file("model-settings.json")
+
+    assert model_settings.name == tmp_path.name
+
+
+@pytest.mark.parametrize("name", [0, False, None, "   "])
+def test_model_settings_parse_file_rejects_invalid_name_instead_of_fallback(
+    tmp_path, name
+):
+    model_dir = tmp_path / "directory-model"
+    model_dir.mkdir()
+    settings_path = model_dir / "model-settings.json"
+    settings_path.write_text(
+        json.dumps({"name": name, "implementation": "tests.fixtures.SumModel"})
+    )
+
+    with pytest.raises(ValidationError):
+        ModelSettings.parse_file(str(settings_path))
 
 
 def test_settings_from_env(monkeypatch):
@@ -27,6 +167,448 @@ def test_settings_debug_default_is_disabled(monkeypatch):
     assert settings.debug is False
 
 
+def test_settings_log_level_default_is_info(monkeypatch):
+    monkeypatch.delenv("MLSERVER_LOG_LEVEL", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.log_level == "INFO"
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
+def test_settings_log_level_from_env(monkeypatch, level):
+    monkeypatch.setenv("MLSERVER_LOG_LEVEL", level)
+    settings = Settings(_env_file=None)
+    assert settings.log_level == level
+
+
+@pytest.mark.parametrize(
+    "env_val, expected", [("warning", "WARNING"), ("error", "ERROR")]
+)
+def test_settings_log_level_from_env_case_insensitive(monkeypatch, env_val, expected):
+    monkeypatch.setenv("MLSERVER_LOG_LEVEL", env_val)
+    settings = Settings(_env_file=None)
+    assert settings.log_level == expected
+
+
+def test_settings_log_level_invalid_from_env_defaults_to_info(monkeypatch):
+    monkeypatch.setenv("MLSERVER_LOG_LEVEL", "BOGUS")
+    with pytest.warns(UserWarning, match="Unrecognised log_level"):
+        settings = Settings(_env_file=None)
+    assert settings.log_level == "INFO"
+
+
+@pytest.mark.parametrize(
+    "env_val, expected",
+    [(" DEBUG ", "DEBUG"), ("info\n", "INFO")],
+)
+def test_settings_log_level_strips_whitespace(monkeypatch, env_val, expected):
+    monkeypatch.setenv("MLSERVER_LOG_LEVEL", env_val)
+    settings = Settings(_env_file=None)
+    assert settings.log_level == expected
+
+
+def test_settings_access_log_default_is_enabled(monkeypatch):
+    monkeypatch.delenv("MLSERVER_ACCESS_LOG", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.access_log is True
+
+
+@pytest.mark.parametrize("val", ["false", "False", "0", "no"])
+def test_settings_access_log_from_env(monkeypatch, val):
+    monkeypatch.setenv("MLSERVER_ACCESS_LOG", val)
+    settings = Settings(_env_file=None)
+    assert settings.access_log is False
+
+
+def test_settings_access_log_independent_of_debug(monkeypatch):
+    monkeypatch.setenv("MLSERVER_ACCESS_LOG", "false")
+    monkeypatch.setenv("MLSERVER_DEBUG", "true")
+    settings = Settings(_env_file=None)
+    assert settings.access_log is False
+    assert settings.debug is True
+
+
+@pytest.mark.parametrize(
+    "access_log, debug, expect_access_log_in_config",
+    [
+        (True, False, True),
+        (True, True, True),
+        (False, False, False),
+        (False, True, False),
+    ],
+)
+def test_rest_server_config_uses_access_log_setting(
+    access_log: bool, debug: bool, expect_access_log_in_config: bool
+):
+    settings = Settings(access_log=access_log, debug=debug)
+
+    from mlserver.rest.server import RESTServer
+    from unittest.mock import MagicMock
+
+    server = RESTServer.__new__(RESTServer)
+    server._settings = settings
+    server._app = MagicMock()
+
+    config = server._get_config()
+    assert config.access_log is expect_access_log_in_config
+
+
+@pytest.mark.parametrize(
+    "access_log, debug, expect_health_filter",
+    [
+        (True, False, True),
+        (True, True, False),
+        (False, False, False),
+        (False, True, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rest_health_log_filter_condition(
+    access_log: bool, debug: bool, expect_health_filter: bool
+):
+    from mlserver.rest.server import RESTServer
+    from unittest.mock import MagicMock, AsyncMock
+
+    settings = Settings(access_log=access_log, debug=debug)
+    server = RESTServer.__new__(RESTServer)
+    server._settings = settings
+    server._app = MagicMock()
+
+    with patch(
+        "mlserver.rest.server.disable_health_access_logs"
+    ) as mock_disable, patch.object(
+        server, "_get_config", return_value=MagicMock()
+    ), patch(
+        "mlserver.rest.server._NoSignalServer"
+    ) as mock_server_cls:
+        mock_instance = MagicMock()
+        mock_instance.serve = AsyncMock()
+        mock_server_cls.return_value = mock_instance
+        await server.start()
+
+    if expect_health_filter:
+        mock_disable.assert_called_once()
+    else:
+        mock_disable.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_grpc_interceptor_default_skips_health_methods(caplog):
+    from mlserver.grpc.interceptors import LoggingInterceptor
+    from unittest.mock import MagicMock, AsyncMock
+
+    interceptor = LoggingInterceptor()
+    mock_handler = MagicMock()
+    mock_continuation = AsyncMock(return_value=mock_handler)
+
+    health_details = MagicMock()
+    health_details.method = "/inference.GRPCInferenceService/ServerLive"
+
+    with caplog.at_level(logging.INFO, logger="mlserver.grpc"):
+        await interceptor.intercept_service(mock_continuation, health_details)
+
+    assert "/inference.GRPCInferenceService/ServerLive" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "health_method",
+    [
+        "/inference.GRPCInferenceService/ServerLive",
+        "/inference.GRPCInferenceService/ServerReady",
+        "/inference.GRPCInferenceService/ModelReady",
+    ],
+)
+async def test_grpc_interceptor_filters_health_methods(caplog, health_method):
+    from mlserver.grpc.interceptors import LoggingInterceptor
+    from unittest.mock import MagicMock, AsyncMock
+
+    interceptor = LoggingInterceptor(skip_health=True)
+    mock_handler = MagicMock()
+    mock_continuation = AsyncMock(return_value=mock_handler)
+
+    health_details = MagicMock()
+    health_details.method = health_method
+
+    with caplog.at_level(logging.INFO, logger="mlserver.grpc"):
+        await interceptor.intercept_service(mock_continuation, health_details)
+
+    assert health_method not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_grpc_interceptor_logs_non_health_methods(caplog):
+    from mlserver.grpc.interceptors import LoggingInterceptor
+    from unittest.mock import MagicMock, AsyncMock
+
+    interceptor = LoggingInterceptor(skip_health=True)
+    mock_handler = MagicMock()
+    mock_continuation = AsyncMock(return_value=mock_handler)
+
+    infer_details = MagicMock()
+    infer_details.method = "/inference.GRPCInferenceService/ModelInfer"
+
+    with caplog.at_level(logging.INFO, logger="mlserver.grpc"):
+        await interceptor.intercept_service(mock_continuation, infer_details)
+
+    assert "/inference.GRPCInferenceService/ModelInfer" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "health_method",
+    [
+        "/inference.GRPCInferenceService/ServerLive",
+        "/inference.GRPCInferenceService/ServerReady",
+        "/inference.GRPCInferenceService/ModelReady",
+    ],
+)
+async def test_grpc_interceptor_logs_health_when_skip_false(caplog, health_method):
+    from mlserver.grpc.interceptors import LoggingInterceptor
+    from unittest.mock import MagicMock, AsyncMock
+
+    interceptor = LoggingInterceptor(skip_health=False)
+    mock_handler = MagicMock()
+    mock_continuation = AsyncMock(return_value=mock_handler)
+
+    health_details = MagicMock()
+    health_details.method = health_method
+
+    with caplog.at_level(logging.INFO, logger="mlserver.grpc"):
+        await interceptor.intercept_service(mock_continuation, health_details)
+
+    assert health_method in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# REST HealthEndpointFilter unit tests
+# ---------------------------------------------------------------------------
+
+
+class TestHealthEndpointFilter:
+    @staticmethod
+    def _make_record(*args):
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, "", 0, "msg", (), None
+        )
+        record.args = args
+        return record
+
+    def test_suppresses_health_live(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record("127.0.0.1:8080", "GET", "/v2/health/live")
+        assert f.filter(record) is False
+
+    def test_suppresses_health_ready(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record("127.0.0.1:8080", "GET", "/v2/health/ready")
+        assert f.filter(record) is False
+
+    def test_suppresses_model_ready(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record("127.0.0.1:8080", "GET", "/v2/models/my-model/ready")
+        assert f.filter(record) is False
+
+    def test_suppresses_successful_model_ready_with_status(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            "127.0.0.1:8080", "GET", "/v2/models/my-model/ready", "1.1", 200
+        )
+        assert f.filter(record) is False
+
+    def test_allows_failed_model_ready_with_status(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            "127.0.0.1:8080", "GET", "/v2/models/my-model/ready", "1.1", 503
+        )
+        assert f.filter(record) is True
+
+    def test_allows_failed_health_ready_with_status(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            "127.0.0.1:8080", "GET", "/v2/health/ready", "1.1", 503
+        )
+        assert f.filter(record) is True
+
+    def test_allows_infer_endpoint(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            "127.0.0.1:8080", "POST", "/v2/models/my-model/infer"
+        )
+        assert f.filter(record) is True
+
+    def test_suppresses_versioned_model_ready(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            "127.0.0.1:8080", "GET", "/v2/models/my-model/versions/1/ready"
+        )
+        assert f.filter(record) is False
+
+    def test_allows_post_to_health_path(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record("127.0.0.1:8080", "POST", "/v2/health/live")
+        assert f.filter(record) is True
+
+    def test_suppresses_bytes_health_path(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(b"127.0.0.1:8080", b"GET", b"/v2/health/live")
+        assert f.filter(record) is False
+
+    def test_suppresses_bytes_model_ready_path(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = self._make_record(
+            b"127.0.0.1:8080", b"GET", b"/v2/models/my-model/ready"
+        )
+        assert f.filter(record) is False
+
+    def test_allows_non_tuple_args(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, "", 0, "msg", (), None
+        )
+        record.args = "not a tuple"
+        assert f.filter(record) is True
+
+    def test_allows_short_tuple_args(self):
+        from mlserver.rest.logging import HealthEndpointFilter
+
+        f = HealthEndpointFilter()
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, "", 0, "msg", (), None
+        )
+        record.args = ("127.0.0.1:8080",)
+        assert f.filter(record) is True
+
+
+@pytest.fixture(autouse=False)
+def _clean_uvicorn_filters():
+    from mlserver.rest.logging import clear_uvicorn_access_log_filters
+
+    clear_uvicorn_access_log_filters()
+    yield
+    clear_uvicorn_access_log_filters()
+
+
+def test_disable_health_access_logs_is_idempotent(_clean_uvicorn_filters):
+    from mlserver.rest.logging import (
+        disable_health_access_logs,
+        HealthEndpointFilter,
+    )
+
+    uvicorn_logger = logging.getLogger("uvicorn.access")
+    disable_health_access_logs()
+    disable_health_access_logs()
+    count = sum(
+        1 for f in uvicorn_logger.filters if isinstance(f, HealthEndpointFilter)
+    )
+    assert count == 1
+
+
+def test_clear_uvicorn_access_log_filters(_clean_uvicorn_filters):
+    from mlserver.rest.logging import (
+        disable_health_access_logs,
+        clear_uvicorn_access_log_filters,
+        HealthEndpointFilter,
+    )
+
+    uvicorn_logger = logging.getLogger("uvicorn.access")
+    disable_health_access_logs()
+    assert any(isinstance(f, HealthEndpointFilter) for f in uvicorn_logger.filters)
+
+    clear_uvicorn_access_log_filters()
+    assert not any(isinstance(f, HealthEndpointFilter) for f in uvicorn_logger.filters)
+
+
+@pytest.mark.asyncio
+async def test_rest_server_stop_removes_health_filter(_clean_uvicorn_filters):
+    from mlserver.rest.server import RESTServer
+    from mlserver.rest.logging import (
+        disable_health_access_logs,
+        HealthEndpointFilter,
+    )
+    from unittest.mock import MagicMock
+
+    uvicorn_logger = logging.getLogger("uvicorn.access")
+
+    settings = Settings(access_log=True, debug=False)
+    server = RESTServer.__new__(RESTServer)
+    server._settings = settings
+    server._server = MagicMock()
+
+    disable_health_access_logs()
+    assert any(isinstance(f, HealthEndpointFilter) for f in uvicorn_logger.filters)
+
+    await server.stop()
+    server._server.handle_exit.assert_called_once_with(sig=signal.SIGINT, frame=None)
+    assert not any(isinstance(f, HealthEndpointFilter) for f in uvicorn_logger.filters)
+
+
+# ---------------------------------------------------------------------------
+# gRPC server init integration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "access_log, debug, expect_interceptor, expect_skip_health",
+    [
+        (True, False, True, True),
+        (True, True, True, False),
+        (False, False, False, None),
+        (False, True, False, None),
+    ],
+)
+def test_grpc_create_server_interceptor_config(
+    access_log, debug, expect_interceptor, expect_skip_health
+):
+    from mlserver.grpc.server import GRPCServer
+    from mlserver.grpc.interceptors import LoggingInterceptor
+    from unittest.mock import MagicMock
+
+    settings = Settings(access_log=access_log, debug=debug, metrics_endpoint=None)
+    data_plane = MagicMock()
+    model_repo = MagicMock()
+
+    server = GRPCServer(settings, data_plane, model_repo)
+
+    with patch("mlserver.grpc.server.InferenceServicer"), patch(
+        "mlserver.grpc.server.aio.server", return_value=MagicMock()
+    ), patch("mlserver.grpc.server.add_GRPCInferenceServiceServicer_to_server"):
+        server._create_server()
+
+    logging_interceptors = [
+        i for i in server._interceptors if isinstance(i, LoggingInterceptor)
+    ]
+
+    if expect_interceptor:
+        assert len(logging_interceptors) == 1
+        assert logging_interceptors[0]._skip_health is expect_skip_health
+    else:
+        assert len(logging_interceptors) == 0
+
+
 def test_settings_from_env_file(monkeypatch):
     env_file = f"{TESTDATA_PATH}/.test.env"
 
@@ -38,7 +620,7 @@ def test_settings_from_env_file(monkeypatch):
     assert settings.http_port == 9999
     assert settings.debug is True
 
-    assert cors_settings.allow_origin_regex == ".*"
+    assert cors_settings.allow_origins == ["https://app.example.com"]
     assert cors_settings.max_age == 999
 
     assert model_settings.name == "dummy-name"
@@ -540,6 +1122,16 @@ def test_model_settings_serialisation():
     as_dict["implementation"] == expected
 
 
+@pytest.mark.parametrize(
+    ("version", "expected_version"),
+    [(None, None), ("", None), ("v1", "v1")],
+)
+def test_model_parameters_normalizes_empty_version(version, expected_version):
+    parameters = ModelParameters(version=version)
+
+    assert parameters.version == expected_version
+
+
 def test_model_parameters_environment_tarball_blocked_in_production_mode():
     """Test that environment_tarball is rejected in PRODUCTION mode."""
     with pytest.raises(ValueError, match="environment_tarball is not allowed"):
@@ -593,31 +1185,37 @@ def test_model_parameters_both_environments_allowed_in_development_mode(
     assert params.environment_path == "/path/to/env"
 
 
-def test_wildcard_cors_origins_blocked_in_production_mode():
-    """Test that wildcard CORS origins are rejected in PRODUCTION mode."""
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_wildcard_cors_origins_blocked(request, mode):
+    """Test that wildcard CORS origins are rejected."""
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
+
     with pytest.raises(ValueError, match="Wildcard CORS origins"):
         Settings(cors_settings=CORSSettings(allow_origins=["*"]))
 
 
-def test_wildcard_cors_origins_in_list_blocked_in_production_mode():
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_wildcard_cors_origins_in_list_blocked(request, mode):
     """Test that wildcard CORS origins are rejected.
 
     This should work even when mixed with explicit origins.
     """
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
+
     with pytest.raises(ValueError, match="Wildcard CORS origins"):
         Settings(
             cors_settings=CORSSettings(allow_origins=["https://app.example.com", "*"])
         )
 
 
-def test_cors_origin_regex_blocked_in_production_mode():
-    """Test that CORS origin regex patterns are rejected in PRODUCTION mode."""
-    with pytest.raises(ValueError, match="CORS origin regex patterns not allowed"):
-        Settings(cors_settings=CORSSettings(allow_origin_regex=".*"))
+@pytest.mark.parametrize("mode", ["production_mode", "development_mode"])
+def test_explicit_cors_origins_allowed(request, mode):
+    """Test that explicit CORS origins are allowed."""
+    if mode == "development_mode":
+        request.getfixturevalue("development_mode")
 
-
-def test_explicit_cors_origins_allowed_in_production_mode():
-    """Test that explicit CORS origins are allowed in PRODUCTION mode."""
     # Should not raise
     settings = Settings(
         cors_settings=CORSSettings(
@@ -628,20 +1226,6 @@ def test_explicit_cors_origins_allowed_in_production_mode():
         "https://app.example.com",
         "https://dashboard.example.com",
     ]
-
-
-def test_wildcard_cors_origins_allowed_in_development_mode(development_mode):
-    """Test that wildcard CORS origins are allowed in DEVELOPMENT mode."""
-    # Should not raise
-    settings = Settings(cors_settings=CORSSettings(allow_origins=["*"]))
-    assert settings.cors_settings.allow_origins == ["*"]
-
-
-def test_cors_origin_regex_allowed_in_development_mode(development_mode):
-    """Test that CORS origin regex patterns are allowed in DEVELOPMENT mode."""
-    # Should not raise
-    settings = Settings(cors_settings=CORSSettings(allow_origin_regex=".*"))
-    assert settings.cors_settings.allow_origin_regex == ".*"
 
 
 def test_model_settings_custom_runtime_allowed_in_development_mode(development_mode):
@@ -755,36 +1339,6 @@ def test_canonicalize_runtime_import_path_builtins():
         == "mlserver_lightgbm.LightGBMModel"
     )
     assert (
-        canonicalize_runtime_import_path("mlserver_mlflow.runtime.MLflowRuntime")
-        == "mlserver_mlflow.MLflowRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_huggingface.runtime.HuggingFaceRuntime"
-        )
-        == "mlserver_huggingface.HuggingFaceRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_alibi_detect.runtime.AlibiDetectRuntime"
-        )
-        == "mlserver_alibi_detect.AlibiDetectRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path(
-            "mlserver_alibi_explain.runtime.AlibiExplainRuntime"
-        )
-        == "mlserver_alibi_explain.AlibiExplainRuntime"
-    )
-    assert (
-        canonicalize_runtime_import_path("mlserver_catboost.catboost.CatboostModel")
-        == "mlserver_catboost.CatboostModel"
-    )
-    assert (
-        canonicalize_runtime_import_path("mlserver_mllib.mllib.MLlibModel")
-        == "mlserver_mllib.MLlibModel"
-    )
-    assert (
         canonicalize_runtime_import_path("mlserver_onnx.onnx.OnnxModel")
         == "mlserver_onnx.OnnxModel"
     )
@@ -849,3 +1403,23 @@ def test_clear_trusted_runtime_caches_multiple_calls():
     clear_trusted_runtime_caches()
     clear_trusted_runtime_caches()
     clear_trusted_runtime_caches()
+
+
+def test_worker_binary_requires_binary_tensor():
+    """Test that rest_worker_binary without rest_binary_tensor is rejected."""
+    with pytest.raises(ValueError, match="rest_worker_binary requires"):
+        Settings(rest_worker_binary=True)
+
+
+def test_worker_binary_with_binary_tensor_allowed():
+    """Test that both binary settings together are valid."""
+    settings = Settings(rest_binary_tensor=True, rest_worker_binary=True)
+    assert settings.rest_binary_tensor is True
+    assert settings.rest_worker_binary is True
+
+
+def test_worker_binary_defaults_off():
+    """Test that both binary settings default to disabled."""
+    settings = Settings()
+    assert settings.rest_binary_tensor is False
+    assert settings.rest_worker_binary is False

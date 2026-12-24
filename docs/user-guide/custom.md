@@ -288,8 +288,8 @@ In these cases, to load your custom runtime, MLServer will need access to these
 dependencies.
 
 It is possible to load this custom set of dependencies by providing them
-through an [environment tarball](../examples/conda/README) or by giving a
-path to an already exisiting python environment. Both paths can be
+through an environment tarball (`environment_tarball`) or by giving a
+path to an already existing python environment (`environment_path`). Both paths can be
 specified within your `model-settings.json` file.
 
 ```{warning}
@@ -322,11 +322,10 @@ as the main process. Consult the tables below for environment compatibility.
 | 🟢     | Supported    |
 | 🔵     | Untested     |
 
-| Worker Python \ Server Python | 3.10 | 3.11 | 3.12 |
-| ----------------------------- | ---- | ---- | ---- |
-| 3.10                          | 🟢   | 🟢   | 🟢   |
-| 3.11                          | 🟢   | 🟢   | 🟢   |
-| 3.12                          | 🟢   | 🟢   | 🟢   |
+| Worker Python \ Server Python | 3.11 | 3.12 |
+| ----------------------------- | ---- | ---- |
+| 3.11                          | 🟢   | 🟢   |
+| 3.12                          | 🟢   | 🟢   |
 
 If we take the [previous example](#loading-a-custom-mlserver-runtime) above as
 a reference, we could extend it to include our custom environment as:

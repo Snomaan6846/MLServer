@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "mlserver-sklearn"
-version = "1.7.1+rhaiv.10"
+version = "1.7.1+rhaiv.16"
 description = "Scikit-Learn runtime for MLServer"
 authors = ["Seldon Technologies Ltd. <hello@seldon.io>"]
 license = "Apache-2.0"
@@ -8,7 +8,7 @@ readme = "README.md"
 packages = [{include = "mlserver_sklearn"}]
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.13"
+python = ">=3.11,<3.13"
 scikit-learn = "*"
 joblib = "*"
 mlserver = "*"
